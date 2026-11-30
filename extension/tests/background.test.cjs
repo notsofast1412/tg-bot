@@ -6,7 +6,7 @@ const vm = require('node:vm');
 const {webcrypto: crypto} = require('node:crypto');
 const {FakeClock, flush} = require('./fake_clock.cjs');
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-function environment({browserId, userAgent = '', browserSelected = true, ready, monitoring = true, existing, count = 1, parallelism = 1, hold = false, stale = false, timeout = 1000, clock, local: initialLocal = {}} = {}) {
+function environment({browserId, userAgent = '', browserSelected = true, desktopStages = [], ready, monitoring = true, existing, count = 1, parallelism = 1, hold = false, stale = false, timeout = 1000, clock, local: initialLocal = {}} = {}) {
   const calls = [], created = [], changed = [], closed = [], pending = [], ruleUpdates = [], rules = new Map(), documents = new Map(), tabs = new Map();
   const local = {key: 'fixture', enabled: true, ...initialLocal}, session = {};
   let reads = 0, nextTabId = 2, onMessage;
@@ -15,7 +15,7 @@ function environment({browserId, userAgent = '', browserSelected = true, ready, 
     tabs.set(1, {id: 1, url: existing});
     documents.set(1, 'legacy-document');
   }
-  const jobs = Array.from({length: count}, (_, i) => ({id: i + 1, market: 'ozon', article: String(i + 1), variant: '', url: `https://www.ozon.ru/product/${i + 1}/`, lease: `lease${i}`, timeout_ms: timeout}));
+  const jobs = Array.from({length: count}, (_, i) => ({id: i + 1, market: 'ozon', article: String(i + 1), variant: '', url: `https://www.ozon.ru/product/${i + 1}/`, lease: `lease${i}`, staging_url: desktopStages[i], timeout_ms: timeout}));
   const storage = object => ({get: async () => ({...object}), set: async value => Object.assign(object, value), remove: async keys => { for (const key of [].concat(keys)) delete object[key]; }});
   const listener = {addListener() {}};
   const context = vm.createContext({URL, AbortController, crypto, console, navigator: {userAgent},
@@ -24,7 +24,7 @@ function environment({browserId, userAgent = '', browserSelected = true, ready, 
     fetch: async (url, options) => {
       assert.equal(new URL(url).origin, 'http://127.0.0.1:18765');
       calls.push({url, browser: options.headers['X-PaintWatch-Browser'], body: options.body ? JSON.parse(options.body) : null});
-      const data = url.endsWith('/status') ? {protocol: 2, browser_selected: browserSelected, ready, monitoring, parallelism, wb_price_kind: 'wb_wallet', availability_status: true} : url.endsWith('/next') ? {job: jobs.shift() || null} : {ok: true};
+      const data = url.endsWith('/status') ? {protocol: 2, zephium_desktop_tabs: true, browser_selected: browserSelected, ready, monitoring, parallelism, wb_price_kind: 'wb_wallet', availability_status: true} : url.endsWith('/next') ? {job: jobs.shift() || null} : {ok: true};
       return {ok: true, json: async () => data};
     },
     chrome: {
@@ -550,5 +550,25 @@ test('idle browsers identify themselves and skip job claims and tab sweeps', asy
     assert.ok(e.calls[0].url.endsWith('/status'));
     assert.equal(e.closed.length, 0);
     assert.equal(e.created.length, 0);
+  }
+});
+
+test('Zephium adopts only the native tab assigned to each lease and closes it after collection', async () => {
+  for (const lightweight of [false, true]) {
+    const base = 'http://127.0.0.1:18765/zephium-tab#';
+    const stages = ['a', 'b', 'c'].map(c => base + (Math.floor(Date.now()/1000) + 60) + '-' + c.repeat(32));
+    const e = environment({browserId:'ncfenelmdhpeekoobppeemhmlhgaopck', count:2, parallelism:2, desktopStages:stages, local:{lightweight}});
+    stages.forEach((url, i) => e.tabs.set(i+10, {id:i+10,url}));
+    e.context.chrome.tabs.create = async () => { throw Error('No background tab creation'); };
+    e.context.chrome.scripting = {executeScript: async ({target:{tabId},args:[stage,url]}) => {
+      assert.equal(e.tabs.get(tabId).url, stage);
+      await e.context.chrome.tabs.update(tabId,{url});
+    }};
+    await e.context.tick(); await e.settle();
+    assert.deepEqual(e.calls.filter(c => c.url.endsWith('/result')).map(c => c.body.price), [35000,35000]);
+    assert.ok(e.calls.filter(c => c.url.endsWith('/next')).every(c => c.body.desktop_tab));
+    assert.deepEqual(e.closed.sort(), [10,11]);
+    assert.ok(e.tabs.has(12));
+    assert.equal(e.ruleUpdates.length > 0, lightweight);
   }
 });

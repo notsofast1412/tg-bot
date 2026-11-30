@@ -82,3 +82,21 @@ jobs:
           path: dist/PaintWatch/
           if-no-files-found: error
           retention-days: 14
+  zephium-smoke:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: windows-2022
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Zephium 1.0.5 and verify two native tab launches
+        shell: pwsh
+        run: |
+          $setup = Join-Path $env:RUNNER_TEMP 'Zephium-Windows-x64-setup.exe'
+          Invoke-WebRequest 'https://github.com/zephium-browser/Zephium/releases/download/v1.0.5/Zephium-Windows-x64-setup.exe' -OutFile $setup
+          if ((Get-FileHash $setup -Algorithm SHA256).Hash -ne '21f51a4b90a23317a7b07a86a8c63ecfa2dad5fd0996d12ba50bbadd3df0bbfe') { throw 'Installer digest mismatch' }
+          $install = Start-Process $setup -ArgumentList '/S' -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw "Installer exit $($install.ExitCode)" }
+          python -m tools.smoke_zephium_windows

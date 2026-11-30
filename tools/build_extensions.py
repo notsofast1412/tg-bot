@@ -20,6 +20,7 @@ def main():
     chrome = manifest.copy()
     # Unpacked Chrome installations keep their path-derived ID. Zephium needs a key.
     del chrome["key"]
+    manifest["permissions"] = [*manifest["permissions"], "tabs"]
     archive = (
         root / "downloads" / f"PaintWatch-Chrome-Zephium-{manifest['version']}.zip"
     )

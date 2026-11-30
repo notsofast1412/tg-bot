@@ -8,9 +8,8 @@ import time
 
 from .domain import CURRENT_PRICE_STATUSES, TAGS, PriceError
 
-CARD_ALERT_START = 200
+CARD_ALERT_THRESHOLDS = {"wb": (50, 25), "ozon": (200, 150)}
 CARD_ALERT_STEP = 100
-CARD_ALERT_RESET = 150
 REPEAT_DROP = 1500  # kopecks; cumulative decrease from the last confirmed notification
 
 
@@ -69,9 +68,7 @@ class Store:
                 CREATE INDEX IF NOT EXISTS checks_product ON checks(product_id,checked_at);
                 CREATE INDEX IF NOT EXISTS history_product ON history(product_id,observed_at);
                 CREATE INDEX IF NOT EXISTS products_with_issues ON products(id) WHERE enabled=1 AND issue<>'';
-                CREATE TABLE IF NOT EXISTS card_error_alerts(
-                    owner INTEGER PRIMARY KEY,level INTEGER NOT NULL,claim TEXT,retry_at INTEGER NOT NULL DEFAULT 0
-                );
+                CREATE INDEX IF NOT EXISTS market_issues ON products(market,id) WHERE enabled=1 AND issue<>'';
                 CREATE INDEX IF NOT EXISTS products_due ON products(enabled,next_check);
                 CREATE INDEX IF NOT EXISTS checks_latest ON checks(product_id,id);
                 CREATE INDEX IF NOT EXISTS outbox_state ON outbox(state,id);
@@ -111,24 +108,36 @@ class Store:
                 db.execute(
                     "ALTER TABLE products ADD COLUMN name_edited INTEGER NOT NULL DEFAULT 0"
                 )
-            # Observe recovery in the product transaction, even between two Telegram polls.
-            for event, condition in (
-                ("DELETE", ""),
-                ("UPDATE OF issue,enabled", "AND (NEW.enabled<>1 OR NEW.issue='')"),
-            ):
-                name = "card_alert_reset_" + event.split()[0].lower()
-                db.execute(f"""
-                    CREATE TRIGGER IF NOT EXISTS {name} AFTER {event} ON products
-                    WHEN OLD.enabled=1 AND OLD.issue<>'' {condition}
-                         AND EXISTS (SELECT 1 FROM card_error_alerts WHERE level>0)
-                    BEGIN
-                        UPDATE card_error_alerts SET level=0,claim=NULL
-                        WHERE level>0 AND NOT EXISTS (
-                            SELECT 1 FROM products WHERE enabled=1 AND issue<>''
-                            LIMIT 1 OFFSET {CARD_ALERT_RESET}
-                        );
-                    END
-                """)
+            # A historical combined alert cannot be assigned to either marketplace.
+            columns = {
+                r["name"] for r in db.execute("PRAGMA table_info(card_error_alerts)")
+            }
+            if columns and "market" not in columns:
+                db.execute("DROP TRIGGER IF EXISTS card_alert_reset_update")
+                db.execute("DROP TRIGGER IF EXISTS card_alert_reset_delete")
+                db.execute("DROP TABLE card_error_alerts")
+            db.execute("""CREATE TABLE IF NOT EXISTS card_error_alerts(
+                owner INTEGER NOT NULL, market TEXT NOT NULL, level INTEGER NOT NULL,
+                claim TEXT, retry_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(owner,market))""")
+            # Observe recovery even if the count rises again before the next Telegram poll.
+            for market, (_, reset) in CARD_ALERT_THRESHOLDS.items():
+                for event, condition in (
+                    ("DELETE", ""),
+                    ("UPDATE OF issue,enabled", "AND (NEW.enabled<>1 OR NEW.issue='')"),
+                ):
+                    name = f"card_alert_{market}_reset_{event.split()[0].lower()}"
+                    db.execute(f"""
+                        CREATE TRIGGER IF NOT EXISTS {name} AFTER {event} ON products
+                        WHEN OLD.market='{market}' AND OLD.enabled=1 AND OLD.issue<>'' {condition}
+                             AND EXISTS (SELECT 1 FROM card_error_alerts WHERE market='{market}' AND (level>0 OR retry_at>0))
+                        BEGIN
+                            UPDATE card_error_alerts SET level=0,claim=NULL,retry_at=0
+                            WHERE market='{market}' AND NOT EXISTS (
+                                SELECT 1 FROM products WHERE market='{market}' AND enabled=1 AND issue<>''
+                                LIMIT 1 OFFSET {reset}
+                            );
+                        END
+                    """)
             if version in (1, 2, 3):
                 for table, column in (
                     ("products", "alert_price"),
@@ -288,47 +297,53 @@ class Store:
                 is not None
             )
 
-    def card_issues(self, *, connection=None, limit=-1):
+    def card_issues(self, *, connection=None, limit=-1, market=None):
+        market_filter = " AND market=?" if market else ""
         with self.session(connection) as db:
             return [
                 f"{row['market'].upper()} #{row['id']} {row['name'][:60]}: {row['issue'][:200]}"
                 for row in db.execute(
-                    "SELECT id,market,name,issue FROM products WHERE enabled=1 AND issue<>'' ORDER BY id LIMIT ?",
-                    (limit,),
+                    f"SELECT id,market,name,issue FROM products WHERE enabled=1 AND issue<>''{market_filter} ORDER BY id LIMIT ?",
+                    (market, limit) if market else (limit,),
                 )
             ]
 
-    def claim_card_alert(self, owner, now):
+    def claim_card_alert(self, owner, market, now):
+        start, _ = CARD_ALERT_THRESHOLDS[market]
         with self.session(immediate=True) as db:
             count = db.execute(
-                "SELECT COUNT(*) FROM products WHERE enabled=1 AND issue<>''"
+                "SELECT COUNT(*) FROM products WHERE market=? AND enabled=1 AND issue<>''",
+                (market,),
             ).fetchone()[0]
-            if count < CARD_ALERT_START:
+            if count < start:
                 return None
             row = db.execute(
-                "SELECT level,retry_at FROM card_error_alerts WHERE owner=?", (owner,)
+                "SELECT level,retry_at FROM card_error_alerts WHERE owner=? AND market=?",
+                (owner, market),
             ).fetchone()
             previous = row["level"] if row else 0
-            level = (
-                CARD_ALERT_START
-                + (count - CARD_ALERT_START) // CARD_ALERT_STEP * CARD_ALERT_STEP
-            )
+            level = start + (count - start) // CARD_ALERT_STEP * CARD_ALERT_STEP
             if level <= previous or (row and row["retry_at"] > now):
                 return None
             # Persist before sending so a restart or a lost reply cannot duplicate this level.
             claim = secrets.token_urlsafe(16)
             db.execute(
-                "INSERT INTO card_error_alerts(owner,level,claim) VALUES(?,?,?) "
-                "ON CONFLICT(owner) DO UPDATE SET level=excluded.level,claim=excluded.claim,retry_at=0",
-                (owner, level, claim),
+                "INSERT INTO card_error_alerts(owner,market,level,claim) VALUES(?,?,?,?) "
+                "ON CONFLICT(owner,market) DO UPDATE SET level=excluded.level,claim=excluded.claim,retry_at=0",
+                (owner, market, level, claim),
             )
-            return count, self.card_issues(connection=db, limit=6), claim, previous
+            return (
+                count,
+                self.card_issues(connection=db, limit=6, market=market),
+                claim,
+                previous,
+            )
 
-    def retry_card_alert(self, owner, claim, previous, retry_at):
+    def retry_card_alert(self, owner, market, claim, previous, retry_at):
         with self.db() as db:
             db.execute(
-                "UPDATE card_error_alerts SET level=?,retry_at=?,claim=NULL WHERE owner=? AND claim=?",
-                (previous, retry_at, owner, claim),
+                "UPDATE card_error_alerts SET level=?,retry_at=?,claim=NULL WHERE owner=? AND market=? AND claim=?",
+                (previous, retry_at, owner, market, claim),
             )
 
     def product(self, pid, *, connection=None):

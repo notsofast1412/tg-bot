@@ -132,10 +132,42 @@ def autostart(enabled):
                 pass
 
 
+def zephium_executable():
+    if sys.platform == "win32":
+        import winreg
+
+        try:
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Clients\StartMenuInternet\Zephium\shell\open\command",
+            ) as key:
+                value, _ = winreg.QueryValueEx(key, "")
+            registered = Path(value.strip().strip('"'))
+            if registered.is_absolute() and registered.is_file():
+                return registered
+        except OSError:
+            pass
+        for base in ("LOCALAPPDATA", "PROGRAMFILES", "PROGRAMFILES(X86)"):
+            if directory := os.getenv(base):
+                for binary in ("zephium-desktop.exe", "Zephium.exe"):
+                    path = Path(directory) / "Zephium" / binary
+                    if path.is_file():
+                        return path
+    raise RuntimeError(
+        "Zephium не найден. Запустите установленный Zephium в этом сеансе Windows"
+    )
+
+
 def open_normal_browser(url, browser="chrome"):
     import subprocess
     import webbrowser
 
+    if browser == "zephium":
+        try:
+            subprocess.Popen([str(zephium_executable()), url])
+        except OSError as error:
+            raise RuntimeError("Windows не удалось запустить Zephium") from error
+        return
     if sys.platform == "win32":
         suffix = (
             Path("Google/Chrome/Application/chrome.exe")

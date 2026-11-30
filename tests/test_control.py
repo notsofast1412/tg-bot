@@ -286,6 +286,42 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
         await observe(200)
         self.assertEqual(self.api.send.await_count, 6)
 
+    async def test_wb_and_ozon_have_independent_levels_recovery_and_examples(self):
+        self.seed_card_errors(199)
+        self.store.add([parse_ref(str(n), "wb") for n in range(1, 251)], "", "#arton")
+
+        async def observe(count):
+            with self.store.db() as db:
+                db.execute(
+                    "UPDATE products SET issue=CASE WHEN CAST(article AS INTEGER)<=? THEN 'Сбой WB' ELSE '' END WHERE market='wb'",
+                    (count,),
+                )
+            await self.control.alert(self.api)
+
+        for count in (49, 50, 51, 149, 150, 249, 250, 26, 50):
+            await observe(count)
+        messages = [call.args[1] for call in self.api.send.await_args_list]
+        self.assertEqual(len(messages), 3)
+        for message, count in zip(messages, (50, 150, 250)):
+            self.assertIn(f"WB: карточек с ошибками — {count}", message)
+            self.assertNotIn("OZON #", message)
+        self.store.add([parse_ref("200", "ozon")], "", "#arton")
+        pid = next(
+            p["id"]
+            for p in self.store.products()
+            if p["market"] == "ozon" and p["article"] == "200"
+        )
+        self.store.failure(pid, PriceError("Нет цены"), 0)
+        await observe(25)
+        self.assertIn(
+            "OZON: карточек с ошибками — 200", self.api.send.await_args.args[1]
+        )
+        self.assertNotIn("WB #", self.api.send.await_args.args[1])
+        self.control = TelegramControl(Store(self.temp.name), self.control.vault)
+        await observe(50)
+        self.assertEqual(self.api.send.await_count, 5)
+        self.assertIn("WB: карточек с ошибками — 50", self.api.send.await_args.args[1])
+
     async def test_sold_out_and_delivery_issues_do_not_count_toward_threshold(self):
         self.seed_card_errors(200)
         ref = parse_ref("1", "ozon")

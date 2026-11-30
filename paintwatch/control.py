@@ -8,6 +8,7 @@ import time
 from .add_dialog import AddDialog, CANCEL
 from .domain import money, rub
 from .mentions import ALLOWED_UPDATES, GROUP_COMMANDS, GroupMentions
+from .store import CARD_ALERT_THRESHOLDS
 from .telegram import Telegram, TelegramError
 
 
@@ -419,23 +420,28 @@ class TelegramControl:
         owner = self.owner()
         if not owner:
             return
-        alert = self.store.claim_card_alert(owner, int(time.time()))
-        if alert is None:
-            return
-        count, examples, claim, previous = alert
-        try:
-            await api.send(
-                owner,
-                f"⚠️ PaintWatch: карточек с ошибками — {count}\n\n"
-                + "\n\n".join(examples)
-                + "\n\n/errors — подробности. Проверьте приложение и вкладки Chrome",
-            )
-        except TelegramError as error:
-            if not error.uncertain:
-                self.store.retry_card_alert(
-                    owner, claim, previous, int(time.time()) + max(1, error.delay)
+        for market in CARD_ALERT_THRESHOLDS:
+            alert = self.store.claim_card_alert(owner, market, int(time.time()))
+            if alert is None:
+                continue
+            count, examples, claim, previous = alert
+            try:
+                await api.send(
+                    owner,
+                    f"⚠️ PaintWatch · {market.upper()}: карточек с ошибками — {count}\n\n"
+                    + "\n\n".join(examples)
+                    + "\n\n/errors — подробности. Проверьте приложение и выбранный браузер",
                 )
-            raise
+            except TelegramError as error:
+                if not error.uncertain:
+                    self.store.retry_card_alert(
+                        owner,
+                        market,
+                        claim,
+                        previous,
+                        int(time.time()) + max(1, error.delay),
+                    )
+                raise
 
     async def run(self):
         api, fingerprint = None, None

@@ -53,9 +53,10 @@ class Worker:
                 if self.store.setting("collector", "extension") == "playwright":
                     await collector.open(p)
                 else:
-                    open_normal_browser(
-                        p["url"], self.store.setting("browser", "chrome")
-                    )
+                    browser = self.store.setting("monitor_browser", "auto")
+                    if browser == "auto":
+                        browser = self.store.setting("browser", "chrome")
+                    open_normal_browser(p["url"], browser)
             return "Браузер открыт. После ручной проверки нажмите «Я прошёл проверку»"
         if command == "resume":
             self.store.resume_after_verification(value)

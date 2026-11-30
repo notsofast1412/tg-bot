@@ -12,10 +12,11 @@ from urllib.parse import urlsplit
 
 from .domain import PriceError, Snapshot, parse_ref
 from .parsers import parse_ozon
+from .platform import open_normal_browser
 
 
 MONITOR_BROWSERS = {
-    "auto": "Авто (совместимость)",
+    "auto": "Авто (любой подключённый)",
     "chrome": "Google Chrome",
     "zephium": "Zephium",
     "msedge": "Microsoft Edge",
@@ -115,6 +116,7 @@ class BrowserBridge:
             "availability_status": True,
             "selected_browser": selected,
             "browser_selected": True,
+            "zephium_desktop_tabs": True,
             "monitoring": monitoring or manual > 0,
             "manual": manual,
             "parallelism": capacity,
@@ -139,7 +141,7 @@ class BrowserBridge:
             },
         }
 
-    def job(self, client="local", slot=0, browser="legacy"):
+    def job(self, client="local", slot=0, browser="legacy", desktop_tab=False):
         if not isinstance(client, str) or not re.fullmatch(
             r"[a-zA-Z0-9_-]{1,80}", client
         ):
@@ -218,6 +220,10 @@ class BrowserBridge:
                 price_kind="wb_wallet" if p["market"] == "wb" else "ozon_card",
                 wb_dest=settings["wb_dest"],
             )
+            if browser == "zephium" and desktop_tab:
+                job["staging_url"] = (
+                    f"http://127.0.0.1:{self.port}/zephium-tab#{job['expires']}-{secrets.token_hex(16)}"
+                )
             db.execute(
                 "INSERT INTO check_jobs VALUES(?,?,?,?,?,?)",
                 (
@@ -237,6 +243,8 @@ class BrowserBridge:
                     p["id"],
                 ),
             )
+            if "staging_url" in job:
+                open_normal_browser(job["staging_url"], "zephium")
             return job
 
     def result(self, payload):
@@ -435,7 +443,23 @@ class BrowserBridge:
                 self.end_headers()
 
             def do_GET(self):
-                if not self.authorized():
+                if (
+                    self.path == "/zephium-tab"
+                    and self.headers.get("Host") == f"127.0.0.1:{bridge.port}"
+                ):
+                    body = b"<!doctype html><meta charset=utf-8><title>PaintWatch</title>PaintWatch"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header(
+                        "Content-Security-Policy",
+                        "default-src 'none'; frame-ancestors 'none'",
+                    )
+                    self.send_header("Referrer-Policy", "no-referrer")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif not self.authorized():
                     self.reply(403, {"error": "Код подключения не принят"})
                 elif self.path == "/v1/status":
                     bridge.touch(self.browser())
@@ -465,6 +489,17 @@ class BrowserBridge:
                                 },
                             )
                             return
+                        if (
+                            self.browser() == "zephium"
+                            and payload.get("desktop_tab") is not True
+                        ):
+                            self.reply(
+                                409,
+                                {
+                                    "error": "Обновите extension-Zephium до версии 0.4.16"
+                                },
+                            )
+                            return
                         self.reply(
                             200,
                             {
@@ -472,6 +507,7 @@ class BrowserBridge:
                                     payload.get("client"),
                                     payload.get("slot"),
                                     self.browser(),
+                                    desktop_tab=payload.get("desktop_tab") is True,
                                 )
                             },
                         )
@@ -480,6 +516,8 @@ class BrowserBridge:
                         self.reply(200, {"ok": True})
                     else:
                         self.reply(404, {"error": "Not found"})
+                except RuntimeError as error:
+                    self.reply(503, {"error": str(error)})
                 except (ValueError, TypeError, KeyError, AttributeError):
                     self.reply(409, {"error": "Задание или данные не приняты"})
 

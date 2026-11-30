@@ -85,7 +85,7 @@ class BridgeTests(unittest.TestCase):
     def test_switch_routes_new_jobs_and_keeps_inflight_results(self):
         self.store.add([parse_ref("2", "ozon")], "Другой", "#arton")
         self.store.configure({"monitor_browser": "chrome", "parallelism": 2})
-        claim = {"protocol": 2, "client": "fixture", "slot": 0}
+        claim = {"protocol": 2, "client": "fixture", "slot": 0, "desktop_tab": True}
         self.assertFalse(
             self.call("/v1/status", browser="zephium")[1]["browser_selected"]
         )
@@ -96,9 +96,17 @@ class BridgeTests(unittest.TestCase):
         self.assertIsNone(
             self.call("/v1/next", {**claim, "slot": 1}, browser="chrome")[1]["job"]
         )
-        second = self.call(
-            "/v1/next", {**claim, "client": "second"}, browser="zephium"
-        )[1]["job"]
+        with patch("paintwatch.bridge.open_normal_browser") as launch:
+            second = self.call(
+                "/v1/next", {**claim, "client": "second"}, browser="zephium"
+            )[1]["job"]
+            launch.assert_called_once_with(second["staging_url"], "zephium")
+            self.assertNotIn(second["lease"], second["staging_url"])
+            self.assertTrue(
+                second["staging_url"].startswith(
+                    f"http://127.0.0.1:{self.bridge.port}/zephium-tab#"
+                )
+            )
         self.assertNotEqual(first["id"], second["id"])
         self.assertEqual(
             self.call(
@@ -117,6 +125,27 @@ class BridgeTests(unittest.TestCase):
         )
         self.assertEqual(self.store.product(first["id"])["price"], 268300)
         self.assertEqual(Store(self.temp.name).setting("monitor_browser"), "zephium")
+
+    def test_failed_native_launch_keeps_manual_request_and_releases_slot(self):
+        self.store.configure({"monitor_browser": "zephium", "monitoring": 0})
+        pid = self.store.products()[0]["id"]
+        self.store.request_single_check(pid)
+        claim = {"protocol": 2, "client": "fixture", "slot": 0, "desktop_tab": True}
+        with patch(
+            "paintwatch.bridge.open_normal_browser",
+            side_effect=RuntimeError("Zephium не найден"),
+        ):
+            self.assertEqual(self.call("/v1/next", claim, browser="zephium")[0], 503)
+        self.assertEqual(self.bridge.status()["active"], 0)
+        self.assertEqual(self.bridge.status()["manual"], 1)
+        self.assertEqual(self.store.product(pid)["failures"], 0)
+        with patch("paintwatch.bridge.open_normal_browser") as launch:
+            self.assertIsNone(self.call("/v1/next", claim, browser="chrome")[1]["job"])
+            self.assertEqual(
+                self.call("/v1/next", claim, browser="zephium")[1]["job"]["id"], pid
+            )
+            self.assertIsNone(self.call("/v1/next", claim, browser="zephium")[1]["job"])
+            launch.assert_called_once()
 
     def test_single_card_while_stopped_is_idempotent_and_prioritized(self):
         self.store.stop_monitoring()

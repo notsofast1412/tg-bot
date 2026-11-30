@@ -73,6 +73,19 @@ class WindowTests(unittest.TestCase):
         self.window.refresh()
         self.window.check()
         self.assertEqual(self.window.bridge.status()["manual"], 0)
+
+        def pickers(widget):
+            result = (
+                [widget]
+                if widget.winfo_class() == "TCombobox" and "Zephium" in widget["values"]
+                else []
+            )
+            return result + [
+                entry for child in widget.winfo_children() for entry in pickers(child)
+            ]
+
+        self.assertFalse(pickers(self.window.products_tab))
+        self.assertEqual(len(pickers(self.window.settings_tab)), 1)
         self.window.monitor_browser.set("Zephium")
         self.window.switch_monitor_browser()
         self.assertEqual(self.store.setting("monitor_browser"), "zephium")

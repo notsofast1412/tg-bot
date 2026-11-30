@@ -183,21 +183,6 @@ class Window:
             style="Primary.TButton",
             command=self.scan_all,
         ).pack(side="left")
-        ttk.Label(scan_bar, text="Браузер мониторинга").pack(side="left", padx=(14, 4))
-        self.monitor_browser = tk.StringVar(
-            value=MONITOR_BROWSERS.get(
-                self.store.setting("monitor_browser", "auto"), MONITOR_BROWSERS["auto"]
-            )
-        )
-        picker = ttk.Combobox(
-            scan_bar,
-            textvariable=self.monitor_browser,
-            values=list(MONITOR_BROWSERS.values()),
-            state="readonly",
-            width=22,
-        )
-        picker.pack(side="left")
-        picker.bind("<<ComboboxSelected>>", self.switch_monitor_browser)
         self.scan_status = tk.StringVar()
         ttk.Label(scan_bar, textvariable=self.scan_status, style="Muted.TLabel").pack(
             side="left", padx=12
@@ -299,12 +284,10 @@ class Window:
         self.interval = tk.StringVar(value=str(self.store.interval()))
         self.parallelism = tk.StringVar(value=str(self.store.parallelism()))
         self.check_timeout = tk.StringVar(value=str(self.store.check_timeout()))
-        selected = self.store.setting("browser", "chrome")
-        self.browser = tk.StringVar(
-            value={
-                "msedge": "Microsoft Edge",
-                "chrome": "Google Chrome",
-            }.get(selected, "Google Chrome")
+        self.monitor_browser = tk.StringVar(
+            value=MONITOR_BROWSERS.get(
+                self.store.setting("monitor_browser", "auto"), MONITOR_BROWSERS["auto"]
+            )
         )
         self.dest = tk.StringVar(value=self.store.setting("wb_dest", "-1257786"))
         self.startup = tk.BooleanVar(value=self.store.setting("autostart", "0") == "1")
@@ -350,16 +333,18 @@ class Window:
             ClipboardActions(entry)
             entry.pack(side="left")
             ttk.Label(pool, text=label).pack(side="left", padx=(4, 12))
-        ttk.Label(form, text="Браузер для открытия ссылок").grid(
+        ttk.Label(form, text="Браузер мониторинга и ссылок").grid(
             row=5, column=0, sticky="w", pady=8
         )
-        ttk.Combobox(
+        picker = ttk.Combobox(
             form,
-            textvariable=self.browser,
-            values=["Google Chrome", "Microsoft Edge"],
+            textvariable=self.monitor_browser,
+            values=list(MONITOR_BROWSERS.values()),
             state="readonly",
             width=36,
-        ).grid(row=5, column=1, sticky="w", padx=16)
+        )
+        picker.grid(row=5, column=1, sticky="w", padx=16)
+        picker.bind("<<ComboboxSelected>>", self.switch_monitor_browser)
         ttk.Checkbutton(
             form, text="Запускать при входе в Windows", variable=self.startup
         ).grid(row=6, column=1, sticky="w", pady=12, padx=16)
@@ -513,9 +498,9 @@ class Window:
             self.parallelism.set(str(self.store.parallelism()))
             self.check_timeout.set(str(self.store.check_timeout()))
         self.extension_status.set(
-            f"Расширение подключено · активных: {load['active']} · ожидают: {load['due']}"
+            f"{self.monitor_browser.get()} · подключено · активных: {load['active']} · готовы к проверке: {load['ready']}"
             if connected
-            else "Ожидаем расширение выбранного браузера"
+            else f"Ожидаем расширение · {self.monitor_browser.get()}"
         )
         self.telegram_status.set(
             self.store.setting("telegram_control_error")
@@ -605,7 +590,10 @@ class Window:
             for key, label in MONITOR_BROWSERS.items()
             if label == self.monitor_browser.get()
         )
-        self.store.configure({"monitor_browser": browser, "collector": "extension"})
+        options = {"monitor_browser": browser, "collector": "extension"}
+        if browser != "auto":
+            options["browser"] = browser
+        self.store.configure(options)
         self.status.set(f"Браузер мониторинга: {self.monitor_browser.get()}")
         self.refresh()
 
@@ -710,12 +698,6 @@ class Window:
                     if sys.platform == "win32"
                     else "Токен хранится только до закрытия приложения (не Windows)"
                 )
-            selected = {
-                "Microsoft Edge": "msedge",
-                "Google Chrome": "chrome",
-                "Chromium": "chromium",
-            }[self.browser.get()]
-            changed_browser = selected != self.store.setting("browser", "chrome")
             if sys.platform == "win32":
                 autostart(self.startup.get())
             elif self.startup.get():
@@ -728,7 +710,6 @@ class Window:
                     "interval": seconds,
                     "parallelism": parallelism,
                     "check_timeout": timeout,
-                    "browser": selected,
                     "wb_dest": dest,
                     "autostart": int(self.startup.get()),
                 }
@@ -736,8 +717,6 @@ class Window:
             if changed_interval:
                 self.store.request_check()
             self.status.set("Настройки сохранены")
-            if changed_browser:
-                self.submit("browser")
         except (ValueError, RuntimeError, OSError) as error:
             messagebox.showerror("Настройки", str(error), parent=self.root)
 
