@@ -239,6 +239,25 @@ class Store:
             )
             return db.execute("SELECT COUNT(*) FROM manual_checks").fetchone()[0]
 
+    def request_single_check(self, pid):
+        with self.session(immediate=True) as db:
+            if not db.execute(
+                "SELECT 1 FROM products WHERE id=? AND enabled=1", (pid,)
+            ).fetchone():
+                return False
+            db.execute(
+                "INSERT INTO manual_checks(product_id, request) VALUES(?,?) "
+                "ON CONFLICT(product_id) DO UPDATE SET request=excluded.request "
+                "WHERE manual_checks.request NOT LIKE 'single:%'",
+                (pid, "single:" + secrets.token_urlsafe(16)),
+            )
+            return True
+
+    def monitor_last_seen(self):
+        browser = self.setting("monitor_browser", "auto")
+        key = "extension_seen" if browser == "auto" else f"extension_seen_{browser}"
+        return int(self.setting(key, "0"))
+
     def manual_request(self, pid, *, connection=None):
         with self.session(connection) as db:
             row = db.execute(

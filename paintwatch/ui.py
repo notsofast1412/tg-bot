@@ -7,7 +7,7 @@ from tkinter import filedialog, messagebox, ttk
 
 from . import __version__
 from .clipboard import ClipboardActions
-from .bridge import BrowserBridge
+from .bridge import MONITOR_BROWSERS, BrowserBridge
 from .domain import display_time, money, parse_batch, rub
 from .platform import SecretStore, autostart, extension_directory
 from .worker import Worker
@@ -183,6 +183,21 @@ class Window:
             style="Primary.TButton",
             command=self.scan_all,
         ).pack(side="left")
+        ttk.Label(scan_bar, text="Браузер мониторинга").pack(side="left", padx=(14, 4))
+        self.monitor_browser = tk.StringVar(
+            value=MONITOR_BROWSERS.get(
+                self.store.setting("monitor_browser", "auto"), MONITOR_BROWSERS["auto"]
+            )
+        )
+        picker = ttk.Combobox(
+            scan_bar,
+            textvariable=self.monitor_browser,
+            values=list(MONITOR_BROWSERS.values()),
+            state="readonly",
+            width=22,
+        )
+        picker.pack(side="left")
+        picker.bind("<<ComboboxSelected>>", self.switch_monitor_browser)
         self.scan_status = tk.StringVar()
         ttk.Label(scan_bar, textvariable=self.scan_status, style="Muted.TLabel").pack(
             side="left", padx=12
@@ -221,7 +236,7 @@ class Window:
         buttons = ttk.Frame(self.products_tab)
         buttons.pack(fill="x", pady=(12, 0))
         for title, action in (
-            ("Проверить по расписанию", self.check),
+            ("Проверить выбранную сейчас", self.check),
             ("Открыть браузер", lambda: self.browser_command("open")),
             ("Я прошёл проверку", lambda: self.browser_command("resume")),
         ):
@@ -335,7 +350,7 @@ class Window:
             ClipboardActions(entry)
             entry.pack(side="left")
             ttk.Label(pool, text=label).pack(side="left", padx=(4, 12))
-        ttk.Label(form, text="Обычный браузер с расширением").grid(
+        ttk.Label(form, text="Браузер для открытия ссылок").grid(
             row=5, column=0, sticky="w", pady=8
         )
         ttk.Combobox(
@@ -397,7 +412,7 @@ class Window:
             ttk.Button(bar, text=label, command=action).pack(side="left", padx=(0, 8))
         ttk.Label(
             self.settings_tab,
-            text="Установите папку расширения через chrome://extensions → Режим разработчика → Загрузить распакованное расширение.\nВ его окне вставьте код подключения. Держите обычный Chrome и PaintWatch открытыми.\nПустое поле токена сохраняет прежний токен. В Windows токен защищён DPAPI.\nСон и выключение останавливают мониторинг. CAPTCHA проходится вручную в обычном браузере.",
+            text="Для Chrome и Edge загрузите папку extension, для Zephium — extension-Zephium.\nВ его окне вставьте код подключения. Держите выбранный браузер и PaintWatch открытыми.\nПустое поле токена сохраняет прежний токен. В Windows токен защищён DPAPI.\nСон и выключение останавливают мониторинг. CAPTCHA проходится вручную в обычном браузере.",
             wraplength=1060,
             style="Muted.TLabel",
         ).pack(anchor="w", pady=16)
@@ -491,7 +506,7 @@ class Window:
         active = self.store.setting("monitoring", "0") == "1"
         import time
 
-        connected = time.time() - int(self.store.setting("extension_seen", "0")) < 120
+        connected = time.time() - self.store.monitor_last_seen() < 120
         load = self.bridge.status()
         if self.notebook.select() != str(self.settings_page):
             self.interval.set(str(self.store.interval()))
@@ -500,7 +515,7 @@ class Window:
         self.extension_status.set(
             f"Расширение подключено · активных: {load['active']} · ожидают: {load['due']}"
             if connected
-            else "Расширение не подключено — откройте обычный Chrome с расширением"
+            else "Ожидаем расширение выбранного браузера"
         )
         self.telegram_status.set(
             self.store.setting("telegram_control_error")
@@ -540,7 +555,7 @@ class Window:
     def scan_all(self):
         count = self.store.request_scan()
         self.status.set(
-            f"Разовая проверка: {count} товаров. Откройте Chrome с расширением"
+            f"Разовая проверка: {count} товаров. Откройте выбранный браузер с расширением"
         )
         self.refresh()
 
@@ -584,11 +599,26 @@ class Window:
             self.store.delete(p["id"])
             self.refresh()
 
+    def switch_monitor_browser(self, event=None):
+        browser = next(
+            key
+            for key, label in MONITOR_BROWSERS.items()
+            if label == self.monitor_browser.get()
+        )
+        self.store.configure({"monitor_browser": browser, "collector": "extension"})
+        self.status.set(f"Браузер мониторинга: {self.monitor_browser.get()}")
+        self.refresh()
+
     def check(self):
-        p = self.selected()
-        self.store.request_check(p["id"] if p else None)
+        product = self.selected()
+        if not product:
+            self.status.set("Выберите одну карточку в таблице")
+            return
+        if not self.store.request_single_check(product["id"]):
+            self.status.set("Карточка на паузе или удалена")
+            return
         self.status.set(
-            "Проверка запрошена с учётом интервала и пауз площадки. Включите мониторинг, если он остановлен"
+            f"Запрошена проверка артикула {product['article']} · {self.monitor_browser.get()}"
         )
         self.refresh()
 
@@ -727,6 +757,11 @@ class Window:
         import os
 
         folder = extension_directory()
+        if (
+            self.store.setting("monitor_browser") == "zephium"
+            and (folder.parent / "extension-Zephium").is_dir()
+        ):
+            folder = folder.parent / "extension-Zephium"
         if sys.platform == "win32" and folder.is_dir():
             os.startfile(str(folder))
         else:

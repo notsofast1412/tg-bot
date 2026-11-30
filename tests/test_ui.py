@@ -66,6 +66,22 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(self.store.setting("interval"), "20")
         self.assertEqual(self.store.setting("monitoring", "0"), "0")
 
+    def test_monitor_browser_and_single_check_use_the_selected_product(self):
+        self.store.add(
+            [parse_ref("123", "wb"), parse_ref("456", "wb")], "Краска", "#arton"
+        )
+        self.window.refresh()
+        self.window.check()
+        self.assertEqual(self.window.bridge.status()["manual"], 0)
+        self.window.monitor_browser.set("Zephium")
+        self.window.switch_monitor_browser()
+        self.assertEqual(self.store.setting("monitor_browser"), "zephium")
+        pid = self.store.products()[0]["id"]
+        self.window.tree.selection_set(str(pid))
+        self.window.check()
+        self.assertEqual(self.window.bridge.status()["manual"], 1)
+        self.assertEqual(self.window.bridge.job(browser="zephium")["id"], pid)
+
     def test_explicit_paste_and_russian_layout_replace_selection_once(self):
         from types import SimpleNamespace
         from paintwatch.ui import ProductDialog

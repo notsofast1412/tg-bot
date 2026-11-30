@@ -14,6 +14,14 @@ from .domain import PriceError, Snapshot, parse_ref
 from .parsers import parse_ozon
 
 
+MONITOR_BROWSERS = {
+    "auto": "Авто (совместимость)",
+    "chrome": "Google Chrome",
+    "zephium": "Zephium",
+    "msedge": "Microsoft Edge",
+}
+
+
 class BrowserBridge:
     def __init__(self, store, key, port=18765):
         self.store, self.key, self.port = store, key, port
@@ -21,16 +29,19 @@ class BrowserBridge:
         self.thread = None
         self.lock = threading.Lock()
         self.seen_lock = threading.Lock()
-        self.last_seen = None
+        self.last_seen = {}
         self.started = time.time()
         self.recent = deque(maxlen=4096)
 
-    def touch(self):
+    def touch(self, browser="legacy"):
         with self.seen_lock:
             now = time.monotonic()
-            if self.last_seen is None or now - self.last_seen >= 10:
-                self.store.configure({"extension_seen": int(time.time())})
-                self.last_seen = now
+            if browser not in self.last_seen or now - self.last_seen[browser] >= 10:
+                seen = int(time.time())
+                self.store.configure(
+                    {"extension_seen": seen, f"extension_seen_{browser}": seen}
+                )
+                self.last_seen[browser] = now
 
     def timing(self, job, successful):
         now = time.time()
@@ -38,18 +49,34 @@ class BrowserBridge:
         duration = max(0, now - created) if type(created) in (int, float) else None
         self.recent.append((now, successful, duration))
 
-    def status(self):
+    def status(self, browser=None):
         now = int(time.time())
         with self.store.db() as db:
             settings = self.store.settings(
                 {
                     "monitoring": "0",
+                    "monitor_browser": "auto",
                     "parallelism": "4",
                     "cooldown_ozon": "0",
                     "cooldown_wb": "0",
                 },
                 connection=db,
             )
+            selected = settings["monitor_browser"]
+            if browser is not None and selected not in ("auto", browser):
+                return {
+                    "ok": True,
+                    "protocol": 2,
+                    "wb_price_kind": "wb_wallet",
+                    "availability_status": True,
+                    "selected_browser": selected,
+                    "browser_selected": False,
+                    "monitoring": False,
+                    "ready": 0,
+                    "active": 0,
+                    "parallelism": 0,
+                    "manual": 0,
+                }
             capacity = max(1, min(32, int(settings["parallelism"])))
             monitoring = settings["monitoring"] == "1"
             active = db.execute(
@@ -86,6 +113,8 @@ class BrowserBridge:
             "protocol": 2,
             "wb_price_kind": "wb_wallet",
             "availability_status": True,
+            "selected_browser": selected,
+            "browser_selected": True,
             "monitoring": monitoring or manual > 0,
             "manual": manual,
             "parallelism": capacity,
@@ -110,7 +139,7 @@ class BrowserBridge:
             },
         }
 
-    def job(self, client="local", slot=0):
+    def job(self, client="local", slot=0, browser="legacy"):
         if not isinstance(client, str) or not re.fullmatch(
             r"[a-zA-Z0-9_-]{1,80}", client
         ):
@@ -123,6 +152,7 @@ class BrowserBridge:
                 {
                     "interval": "600",
                     "monitoring": "0",
+                    "monitor_browser": "auto",
                     "parallelism": "4",
                     "check_timeout": "20",
                     "cooldown_ozon": "0",
@@ -131,6 +161,8 @@ class BrowserBridge:
                 },
                 connection=db,
             )
+            if settings["monitor_browser"] not in ("auto", browser):
+                return None
             interval = max(0, int(settings["interval"]))
             timeout = max(1, min(120, int(settings["check_timeout"])))
             expired = db.execute(
@@ -163,7 +195,7 @@ class BrowserBridge:
                 "SELECT * FROM products WHERE enabled=1 AND ((? AND next_check<=?) OR id IN (SELECT product_id FROM manual_checks)) "
                 "AND id NOT IN (SELECT product_id FROM check_jobs) "
                 "AND ((market='ozon' AND ?<=?) OR (market='wb' AND ?<=?)) "
-                "ORDER BY (id IN (SELECT product_id FROM manual_checks)) DESC,next_check,COALESCE((SELECT MAX(id) FROM checks WHERE product_id=products.id),0),id LIMIT 1",
+                "ORDER BY (id IN (SELECT product_id FROM manual_checks WHERE request LIKE 'single:%')) DESC,(id IN (SELECT product_id FROM manual_checks)) DESC,next_check,COALESCE((SELECT MAX(id) FROM checks WHERE product_id=products.id),0),id LIMIT 1",
                 (
                     int(monitoring),
                     now,
@@ -198,8 +230,12 @@ class BrowserBridge:
                 ),
             )
             db.execute(
-                "UPDATE products SET last_attempt=?,status='Проверяется в Chrome' WHERE id=?",
-                (now, p["id"]),
+                "UPDATE products SET last_attempt=?,status=? WHERE id=?",
+                (
+                    now,
+                    "Проверяется в " + MONITOR_BROWSERS.get(browser, "браузере"),
+                    p["id"],
+                ),
             )
             return job
 
@@ -379,6 +415,10 @@ class BrowserBridge:
                     )
                 )
 
+            def browser(self):
+                value = self.headers.get("X-PaintWatch-Browser")
+                return value if value in ("chrome", "zephium", "msedge") else "legacy"
+
             def do_OPTIONS(self):
                 if not self.origin_allowed():
                     self.reply(403, {"error": "Origin denied"})
@@ -388,7 +428,8 @@ class BrowserBridge:
                     self.send_header("Access-Control-Allow-Origin", origin)
                 self.send_header("Access-Control-Allow-Methods", "GET,POST,OPTIONS")
                 self.send_header(
-                    "Access-Control-Allow-Headers", "Authorization,Content-Type"
+                    "Access-Control-Allow-Headers",
+                    "Authorization,Content-Type,X-PaintWatch-Browser",
                 )
                 self.send_header("Access-Control-Allow-Private-Network", "true")
                 self.end_headers()
@@ -397,8 +438,8 @@ class BrowserBridge:
                 if not self.authorized():
                     self.reply(403, {"error": "Код подключения не принят"})
                 elif self.path == "/v1/status":
-                    bridge.touch()
-                    self.reply(200, bridge.status())
+                    bridge.touch(self.browser())
+                    self.reply(200, bridge.status(self.browser()))
                 else:
                     self.reply(404, {"error": "Not found"})
 
@@ -414,7 +455,7 @@ class BrowserBridge:
                     payload = json.loads(self.rfile.read(size) or b"{}")
                     if not isinstance(payload, dict):
                         raise ValueError
-                    bridge.touch()
+                    bridge.touch(self.browser())
                     if self.path == "/v1/next":
                         if payload.get("protocol") != 2:
                             self.reply(
@@ -428,7 +469,9 @@ class BrowserBridge:
                             200,
                             {
                                 "job": bridge.job(
-                                    payload.get("client"), payload.get("slot")
+                                    payload.get("client"),
+                                    payload.get("slot"),
+                                    self.browser(),
                                 )
                             },
                         )

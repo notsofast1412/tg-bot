@@ -6,7 +6,7 @@ const vm = require('node:vm');
 const {webcrypto: crypto} = require('node:crypto');
 const {FakeClock, flush} = require('./fake_clock.cjs');
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-function environment({ready, monitoring = true, existing, count = 1, parallelism = 1, hold = false, stale = false, timeout = 1000, clock, local: initialLocal = {}} = {}) {
+function environment({browserId, userAgent = '', browserSelected = true, ready, monitoring = true, existing, count = 1, parallelism = 1, hold = false, stale = false, timeout = 1000, clock, local: initialLocal = {}} = {}) {
   const calls = [], created = [], changed = [], closed = [], pending = [], ruleUpdates = [], rules = new Map(), documents = new Map(), tabs = new Map();
   const local = {key: 'fixture', enabled: true, ...initialLocal}, session = {};
   let reads = 0, nextTabId = 2, onMessage;
@@ -18,19 +18,19 @@ function environment({ready, monitoring = true, existing, count = 1, parallelism
   const jobs = Array.from({length: count}, (_, i) => ({id: i + 1, market: 'ozon', article: String(i + 1), variant: '', url: `https://www.ozon.ru/product/${i + 1}/`, lease: `lease${i}`, timeout_ms: timeout}));
   const storage = object => ({get: async () => ({...object}), set: async value => Object.assign(object, value), remove: async keys => { for (const key of [].concat(keys)) delete object[key]; }});
   const listener = {addListener() {}};
-  const context = vm.createContext({URL, AbortController, crypto, console,
+  const context = vm.createContext({URL, AbortController, crypto, console, navigator: {userAgent},
     ...(clock ? {Date: clock.Date} : {}),
     setTimeout: clock ? clock.setTimeout : (fn, delay) => setTimeout(fn, delay === 100 ? 0 : delay), clearTimeout: clock ? clock.clearTimeout : clearTimeout,
     fetch: async (url, options) => {
       assert.equal(new URL(url).origin, 'http://127.0.0.1:18765');
-      calls.push({url, body: options.body ? JSON.parse(options.body) : null});
-      const data = url.endsWith('/status') ? {protocol: 2, ready, monitoring, parallelism, wb_price_kind: 'wb_wallet', availability_status: true} : url.endsWith('/next') ? {job: jobs.shift() || null} : {ok: true};
+      calls.push({url, browser: options.headers['X-PaintWatch-Browser'], body: options.body ? JSON.parse(options.body) : null});
+      const data = url.endsWith('/status') ? {protocol: 2, browser_selected: browserSelected, ready, monitoring, parallelism, wb_price_kind: 'wb_wallet', availability_status: true} : url.endsWith('/next') ? {job: jobs.shift() || null} : {ok: true};
       return {ok: true, json: async () => data};
     },
     chrome: {
       storage: {local: storage(local), session: storage(session)},
       alarms: {onAlarm: listener, create() {}},
-      runtime: {getManifest: () => ({version: '0.4.8'}), getURL: name => `chrome-extension://paintwatch/${name}`, onInstalled: listener, onStartup: listener, onMessage: {addListener: fn => { onMessage = fn; }}},
+      runtime: {id: browserId, getManifest: () => ({version: '0.4.8'}), getURL: name => `chrome-extension://paintwatch/${name}`, onInstalled: listener, onStartup: listener, onMessage: {addListener: fn => { onMessage = fn; }}},
       declarativeNetRequest: {
         getSessionRules: async () => [...rules.values()],
         updateSessionRules: async options => {
@@ -462,7 +462,7 @@ test('desktop disconnect leaves cleanup pending and checks paused until connecti
   e.context.fetch = async () => { throw new TypeError('Failed to fetch'); };
   await e.context.tick();
   assert.equal(e.tabs.size, 2); assert.equal(e.local.cleanupRequested, true);
-  assert.match(e.local.status, /проверки остаются на паузе/);
+  assert.match(e.local.status, /Нет связи/);
   e.context.fetch = fetch;
   await e.context.tick();
   assert.equal(e.tabs.size, 1); assert.equal(e.local.cleanupRequested, false);
@@ -536,5 +536,19 @@ test('media blocking is active before product navigation and failed setup closes
     assert.equal(e.rules.size, 0);
     const result = e.calls.find(c => c.url.endsWith('/result')).body;
     assert.equal(fail ? result.error : result.kind, fail ? 'rule failure' : 'visible');
+  }
+});
+
+test('idle browsers identify themselves and skip job claims and tab sweeps', async () => {
+  for (const [options, name] of [[{}, 'chrome'], [{userAgent:'Mozilla Edg/150'}, 'msedge'],
+    [{browserId:'ncfenelmdhpeekoobppeemhmlhgaopck', userAgent:'Edg/150'}, 'zephium']]) {
+    const e = environment({...options, browserSelected:false, local:{cleanupRequested:true}});
+    extraTabs(e);
+    await e.context.tick();
+    assert.equal(e.calls.length, 1);
+    assert.equal(e.calls[0].browser, name);
+    assert.ok(e.calls[0].url.endsWith('/status'));
+    assert.equal(e.closed.length, 0);
+    assert.equal(e.created.length, 0);
   }
 });

@@ -123,13 +123,11 @@ class TelegramControl:
         ) and self.store.has_enabled_products():
             if (
                 self.store.setting("collector", "extension") == "extension"
-                and time.time()
-                - max(self.started, int(self.store.setting("extension_seen", "0")))
-                > 90
+                and time.time() - max(self.started, self.store.monitor_last_seen()) > 90
             ):
                 issues.insert(
                     0,
-                    "Расширение Chrome не отвечает более 90 секунд. Проверьте браузер и подключение",
+                    "Расширение выбранного браузера не отвечает более 90 секунд. Проверьте браузер и подключение",
                 )
         for event in reversed(
             self.store.queue(states=("pending", "blocked", "uncertain"))

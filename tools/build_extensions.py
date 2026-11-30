@@ -1,11 +1,19 @@
 """Package the Chrome and Zephium variants for an existing PaintWatch installation."""
 
+import argparse
 import json
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--app-dir",
+        type=Path,
+        help="also install both unpacked extensions beside the executable",
+    )
+    app_dir = parser.parse_args().app_dir
     root = Path(__file__).resolve().parents[1]
     extension = root / "extension"
     manifest = json.loads((extension / "manifest.json").read_text(encoding="utf-8"))
@@ -24,6 +32,12 @@ def main():
                         data = (
                             json.dumps(settings, ensure_ascii=False, indent=2) + "\n"
                         ).encode()
+                    if app_dir:
+                        folder = app_dir / (
+                            "extension" if browser == "Chrome" else "extension-Zephium"
+                        )
+                        folder.mkdir(parents=True, exist_ok=True)
+                        (folder / path.name).write_bytes(data)
                     info = ZipInfo(f"{browser}/{path.name}")
                     info.compress_type = ZIP_DEFLATED
                     bundle.writestr(info, data)

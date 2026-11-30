@@ -19,5 +19,6 @@ if ($LASTEXITCODE -ne 0) { throw 'Windows build failed.' }
 Copy-Item README.md dist\PaintWatch\README.md -Force
 Copy-Item docs\windows.md dist\PaintWatch\WINDOWS.md -Force
 Copy-Item docs\telegram.md dist\PaintWatch\TELEGRAM.md -Force
-Copy-Item extension dist\PaintWatch\extension -Recurse -Force
+& $pythonExe tools/build_extensions.py --app-dir dist/PaintWatch
+if ($LASTEXITCODE -ne 0) { throw 'Extension packaging failed.' }
 Write-Host 'Built dist\PaintWatch\PaintWatch.exe. Distribute the entire PaintWatch folder.'

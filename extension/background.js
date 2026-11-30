@@ -1,5 +1,8 @@
 importScripts('extractor.js');
 const BASE = 'http://127.0.0.1:18765';
+// The Windows Zephium package has a stable key; Chrome and Edge use the unkeyed folder.
+const monitorBrowser = chrome.runtime.id === 'ncfenelmdhpeekoobppeemhmlhgaopck' ? 'zephium'
+  : /Edg\//.test(globalThis.navigator?.userAgent || '') ? 'msedge' : 'chrome';
 const CLEANUP_INTERVAL = 30 * 60 * 1000;
 const active = new Map();
 const liveTabs = new Map();
@@ -26,7 +29,7 @@ async function api(path, body) {
     let response;
     try {
       response = await fetch(BASE + path, {method: body === undefined ? 'GET' : 'POST',
-        headers: {Authorization: `Bearer ${key}`, 'Content-Type': 'application/json'},
+        headers: {'X-PaintWatch-Browser': monitorBrowser, Authorization: `Bearer ${key}`, 'Content-Type': 'application/json'},
         ...(body === undefined ? {} : {body: JSON.stringify(body)}), signal: controller.signal});
     } catch {
       throw new Error(controller.signal.aborted ? 'PaintWatch не ответил за 8 секунд. Проверьте приложение' : 'Нет связи с PaintWatch по 127.0.0.1:18765. Запустите PaintWatch.exe и нажмите «Подключить»');
@@ -151,7 +154,7 @@ async function cleanupBrowser(config) {
     if (latest.autoCleanup === false && !latest.cleanupRequested) return true;
     // Persisted leases can outlive a restarted extension. Wait without taking new jobs.
     const status = await api('/v1/status');
-    if (active.size || status.active > 0) return true;
+    if (status.browser_selected === false || active.size || status.active > 0) return true;
     cleanupEpoch++;
     const keeperUrl = chrome.runtime.getURL('idle.html');
     let tabs = await chrome.tabs.query({});
@@ -254,11 +257,15 @@ async function tick() {
   try {
     const config = await chrome.storage.local.get(['enabled', 'client', 'autoCleanup', 'cleanupNextAt', 'cleanupRequested']);
     if (!config.enabled) return;
+    const status = await api('/v1/status');
+    if (status.browser_selected === false) {
+      await showStatus('Подключено. Для мониторинга выбран другой браузер');
+      return;
+    }
     if (await cleanupBrowser(config)) return;
     await cleanupTabs();
     const client = config.client || crypto.randomUUID();
     if (!config.client) await chrome.storage.local.set({client});
-    const status = await api('/v1/status');
     if (status.protocol !== 2 || status.wb_price_kind !== 'wb_wallet' || status.availability_status !== true) throw new Error('Обновите приложение PaintWatch до версии 0.4.5');
     if (!status.monitoring) { await showStatus('Связь есть. Включите мониторинг в PaintWatch'); return; }
     const capacity = Math.min(32, status.parallelism);

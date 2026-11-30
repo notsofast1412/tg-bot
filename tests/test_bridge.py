@@ -23,12 +23,16 @@ class BridgeTests(unittest.TestCase):
         self.bridge.close()
         self.temp.cleanup()
 
-    def call(self, path, body=None, auth="fixture-pairing-key", origin=None):
+    def call(
+        self, path, body=None, auth="fixture-pairing-key", origin=None, browser=None
+    ):
         client = http.client.HTTPConnection("127.0.0.1", self.bridge.port, timeout=5)
         headers = {
             "Authorization": f"Bearer {auth}",
             "Content-Type": "application/json",
         }
+        if browser:
+            headers["X-PaintWatch-Browser"] = browser
         if origin:
             headers["Origin"] = origin
         try:
@@ -77,6 +81,72 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(len(self.store.queue()), 1)
         self.assertEqual(self.call("/v1/result", payload)[0], 409)
         self.assertEqual(len(self.store.history(job["id"])), 1)
+
+    def test_switch_routes_new_jobs_and_keeps_inflight_results(self):
+        self.store.add([parse_ref("2", "ozon")], "Другой", "#arton")
+        self.store.configure({"monitor_browser": "chrome", "parallelism": 2})
+        claim = {"protocol": 2, "client": "fixture", "slot": 0}
+        self.assertFalse(
+            self.call("/v1/status", browser="zephium")[1]["browser_selected"]
+        )
+        for inactive in (None, "msedge", "zephium"):
+            self.assertIsNone(self.call("/v1/next", claim, browser=inactive)[1]["job"])
+        first = self.call("/v1/next", claim, browser="chrome")[1]["job"]
+        self.store.configure({"monitor_browser": "zephium"})
+        self.assertIsNone(
+            self.call("/v1/next", {**claim, "slot": 1}, browser="chrome")[1]["job"]
+        )
+        second = self.call(
+            "/v1/next", {**claim, "client": "second"}, browser="zephium"
+        )[1]["job"]
+        self.assertNotEqual(first["id"], second["id"])
+        self.assertEqual(
+            self.call(
+                "/v1/result",
+                {
+                    **first,
+                    "kind": "visible",
+                    "name": "Краска",
+                    "price": 268300,
+                    "currency": "RUB",
+                    "price_kind": "ozon_card",
+                },
+                browser="chrome",
+            )[0],
+            200,
+        )
+        self.assertEqual(self.store.product(first["id"])["price"], 268300)
+        self.assertEqual(Store(self.temp.name).setting("monitor_browser"), "zephium")
+
+    def test_single_card_while_stopped_is_idempotent_and_prioritized(self):
+        self.store.stop_monitoring()
+        self.store.add([parse_ref("2", "ozon")], "Вторая", "#arton")
+        pid = max(p["id"] for p in self.store.products())
+        self.assertTrue(self.store.request_single_check(pid))
+        request = self.store.manual_request(pid)
+        self.assertTrue(self.store.request_single_check(pid))
+        self.assertEqual(request, self.store.manual_request(pid))
+        self.assertEqual(self.bridge.status()["manual"], 1)
+        job = self.bridge.job()
+        self.assertEqual(job["id"], pid)
+        self.bridge.result(
+            {
+                **job,
+                "kind": "visible",
+                "name": "Краска",
+                "price": 268300,
+                "currency": "RUB",
+                "price_kind": "ozon_card",
+            }
+        )
+        self.assertEqual(self.bridge.status()["manual"], 0)
+        self.assertIsNone(self.bridge.job())
+        self.assertEqual(self.store.setting("monitoring"), "0")
+        self.store.request_scan()
+        self.store.request_single_check(pid)
+        self.assertEqual(self.bridge.job()["id"], pid)
+        self.store.enable(pid, False)
+        self.assertFalse(self.store.request_single_check(pid))
 
     def test_wrong_price_kind_or_wrong_card_never_updates_price(self):
         job = self.bridge.job()
