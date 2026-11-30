@@ -1,0 +1,24 @@
+name: Publish PaintWatch 0.4.15 Windows test archive
+on:
+  push:
+    branches: [delivery/paintwatch-0.4.15-windows]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download the verified build and attach it to its prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          file=PaintWatch-0.4.15-Windows-x64.zip
+          gh api "repos/$GH_REPO/actions/artifacts/15390436541/zip" > "$file"
+          echo "10bc7f51e5c34e9c2f42b73e8b7f6e3f180349650c28b124e9e121cddca8f235  $file" | sha256sum -c -
+          gh release create paintwatch-0.4.15-test "$file" \
+            --target ef937cc6ddd1b53de1aed481266e2d67989f9474 \
+            --prerelease --latest=false --title 'PaintWatch 0.4.15 для Windows x64 — тестовая сборка' \
+            --notes 'Браузер мониторинга выбирается на вкладке «Товары». Для Chrome и Edge загрузите extension, для Zephium загрузите extension-Zephium. «Проверить выбранную сейчас» проверяет одну включённую карточку даже при остановленном расписании. Распакуйте весь архив и запустите PaintWatch.exe под прежним пользователем Windows.'
