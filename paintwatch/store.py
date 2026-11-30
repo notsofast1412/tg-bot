@@ -105,6 +105,12 @@ class Store:
                 CREATE INDEX IF NOT EXISTS telegram_mention_pending ON telegram_mention_targets(bot,chat_id,state,user_id);
             """)
             db.execute("BEGIN IMMEDIATE")
+            if "name_edited" not in {
+                r["name"] for r in db.execute("PRAGMA table_info(products)")
+            }:
+                db.execute(
+                    "ALTER TABLE products ADD COLUMN name_edited INTEGER NOT NULL DEFAULT 0"
+                )
             # Observe recovery in the product transaction, even between two Telegram polls.
             for event, condition in (
                 ("DELETE", ""),
@@ -361,8 +367,8 @@ class Store:
             if not old:
                 return
             db.execute(
-                "UPDATE products SET name=?,tag=?,custom_threshold=?,color=?,volume=?,pack=? WHERE id=?",
-                (name, tag, threshold, color, volume, pack, pid),
+                "UPDATE products SET name_edited=CASE WHEN name<>? THEN 1 ELSE name_edited END,name=?,tag=?,custom_threshold=?,color=?,volume=?,pack=? WHERE id=?",
+                (name, name, tag, threshold, color, volume, pack, pid),
             )
             if old["tag"] != tag or old["custom_threshold"] != threshold:
                 self._rebase(db, pid)
@@ -523,10 +529,27 @@ class Store:
                     "UPDATE outbox SET state='cancelled',error='Цена больше не ниже порога' WHERE product_id=? AND state IN ('pending','blocked')",
                     (pid,),
                 )
+            name = p["name"]
+            if p["market"] == "wb":
+                # Old extensions sometimes saved the review score as a product heading.
+                legacy_score = (
+                    not p["batch"]
+                    and not p["name_edited"]
+                    and re.fullmatch(r"[0-5][.,][0-9]", name)
+                )
+                if (
+                    (name == p["article"] or legacy_score)
+                    and snapshot.name
+                    and snapshot.name != p["article"]
+                    and not re.fullmatch(r"[0-5][.,][0-9]", snapshot.name)
+                ):
+                    name = snapshot.name
+            elif name == p["article"]:
+                name = snapshot.name
             db.execute(
-                "UPDATE products SET name=CASE WHEN name=article THEN ? ELSE name END,price=?,below=?,alert_price=CASE WHEN ? THEN alert_price ELSE NULL END,last_success=?,last_attempt=?,next_check=?,failures=0,status='Проверено',issue='',seller=?,color=CASE WHEN color='' THEN ? ELSE color END,volume=CASE WHEN volume='' THEN ? ELSE volume END,pack=CASE WHEN pack='' THEN ? ELSE pack END WHERE id=?",
+                "UPDATE products SET name=?,price=?,below=?,alert_price=CASE WHEN ? THEN alert_price ELSE NULL END,last_success=?,last_attempt=?,next_check=?,failures=0,status='Проверено',issue='',seller=?,color=CASE WHEN color='' THEN ? ELSE color END,volume=CASE WHEN volume='' THEN ? ELSE volume END,pack=CASE WHEN pack='' THEN ? ELSE pack END WHERE id=?",
                 (
-                    snapshot.name,
+                    name,
                     snapshot.price,
                     int(below),
                     int(below),

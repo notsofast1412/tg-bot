@@ -213,6 +213,77 @@ class BrowserSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.store.queue()), 1)
         self.assertEqual(len(requests), 1)
 
+    async def test_wb_names_on_pages_with_review_headings_or_missing_h1(self):
+        cases = [
+            (
+                "29220626",
+                "664",
+                "Баллончик с краской для граффити A305 Classic Red Красный",
+                '<h1>4,9</h1><h2 class="productTitle--fixture">{name}</h2>',
+            ),
+            (
+                "112046114",
+                "838",
+                "Аэрозольная краска для граффити Easy 1000 мл хром",
+                '<h1>4,8</h1><script type="application/ld+json">{{"@graph":[{{"@type":"Product","sku":"999","name":"Другой товар"}},{{"@type":"Product","sku":"{article}","name":"{name}"}}]}}</script>',
+            ),
+            (
+                "27415615",
+                "531",
+                "Краска для граффити в баллончике матовая Черная/BLACK",
+                '<h1>4,9</h1><link rel="canonical" href="https://www.wildberries.ru/catalog/{article}/detail.aspx"><meta property="og:title" content="{name}">',
+            ),
+            (
+                "708698210",
+                "2592",
+                "Аэрозольная краска в баллоне 6 штук набор",
+                "<title>{name} {article} купить в интернет-магазине Wildberries</title>",
+            ),
+        ]
+        for article, price, name, template in cases:
+            with self.subTest(article=article):
+                await self.page.set_content(
+                    template.format(name=name, article=article)
+                    + f'<span class="mo-typography_colors_danger">{price} ₽</span>'
+                )
+                await self.page.add_script_tag(
+                    path=str(
+                        Path(__file__).resolve().parent.parent
+                        / "extension"
+                        / "extractor.js"
+                    )
+                )
+                report = await self.page.evaluate(
+                    "article => PaintWatchExtract.diagnose(document,{market:'wb',article})",
+                    article,
+                )
+                self.assertTrue(report["titleFound"])
+                self.assertEqual(report["matched"]["name"], name)
+                self.assertEqual(report["matched"]["price"], int(price) * 100)
+
+    async def test_wb_collect_waits_briefly_for_product_title_after_wallet_price(self):
+        ref = parse_ref("29220626", "wb")
+        await self.page.route(
+            "**/*",
+            lambda route: route.fulfill(
+                content_type="text/html; charset=utf-8",
+                body='<h1>4,9</h1><b class="mo-typography_colors_danger">664 ₽</b>',
+            ),
+        )
+        await self.page.goto(ref.url)
+        await self.page.evaluate(
+            "window.chrome={runtime:{onMessage:{addListener:fn=>window.collectListener=fn}}}"
+        )
+        for script in ("extractor.js", "content.js"):
+            await self.page.add_script_tag(
+                path=str(Path(__file__).resolve().parent.parent / "extension" / script)
+            )
+        result = await self.page.evaluate("""() => new Promise(resolve => {
+            collectListener({type:'paintwatch.collect',job:{market:'wb',article:'29220626',variant:'',timeout_ms:2000,deadline:Date.now()+2000}}, {}, resolve);
+            setTimeout(() => document.head.insertAdjacentHTML('beforeend','<meta property="og:title" content="Краска Arton">'), 30);
+        })""")
+        self.assertEqual((result["name"], result["price"]), ("Краска Arton", 66400))
+
     async def test_wb_accent_price_from_user_markup_reaches_store(self):
         ref = parse_ref("708059747", "wb")
         requests = []

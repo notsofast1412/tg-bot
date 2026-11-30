@@ -18,13 +18,17 @@
     // Leave a small margin for replying before the background worker's hard deadline.
     const deadline = Math.min(job.deadline ? job.deadline - Math.min(150, (job.timeout_ms || 20000) * 0.05) : Date.now() + 20000, Date.now() + 120000);
     if (job.documentId && job.documentId !== documentId) return error('Документ карточки уже изменился');
+    let allowArticle = false;
     const read = () => {
       const actual = parser.ref(location.href);
       if (actual.market !== job.market || actual.article !== job.article || actual.variant !== job.variant) return error('Открылась другая карточка');
       const soldOut = parser.soldOut(document, actual);
       if (soldOut) return soldOut;
       const visible = parser.visible(document, actual);
-      if (visible && (!job.seller || visible.seller) && !(current.market === 'wb' && current.variant)) return visible;
+      if (visible && (!job.seller || visible.seller) && !(current.market === 'wb' && current.variant)) {
+        if (visible.name_source === 'article' && !allowArticle) return null;
+        return visible;
+      }
       return blocked();
     };
     const immediate = read();
@@ -38,6 +42,11 @@
       });
       const early = await Promise.race([watcher.promise, grace]);
       if (early) return early;
+      if (current.market === 'wb') {
+        allowArticle = true;
+        const value = read();
+        if (value) return value;
+      }
       if (current.market === 'wb' || parser.ref(location.href).view === 'sold_out_search') {
         return (await watcher.promise) || error(current.market === 'wb'
           ? 'Видимая цена с WB Кошельком не подтверждена. Откройте карточку и запустите диагностику цены в расширении'

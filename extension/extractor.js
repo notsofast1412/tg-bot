@@ -111,6 +111,53 @@
     }
     return found.size === 1 ? [...found][0] : null;
   }
+  function wbName(doc, current) {
+    const clean = value => {
+      const text = String(value || '').replace(/\s+/gu, ' ').trim();
+      if (!text || /^(?:wildberries|вайлдберриз)\s*[-–—|]/iu.test(text) || !/\p{L}/u.test(text) || /^(?:wildberries|вайлдберриз|отзывы|рейтинг|характеристики|оценки|описание|проверка браузера|интернет-магазин.*wildberries)$/iu.test(text)) return '';
+      if (/^(?:[★⭐]\s*)?\d(?:[.,]\d)?\s*(?:из\s*5|зв[её]зд[а-я]*|оцен[а-я]*|отзыв[а-я]*)$/iu.test(text)) return '';
+      return text.slice(0, 300);
+    };
+    // Prefer a product-specific visible title. WB also uses headings for review scores.
+    for (const selector of ['.product-page__title, [class*="productTitle--"], [data-testid="product-title"]', 'h1']) {
+      for (const node of doc.querySelectorAll(selector)) {
+        const name = clean(node.innerText);
+        if (name && rendered(node) && !node.closest('a, aside, nav, [role="dialog"]')) return {name, name_source: 'heading'};
+      }
+    }
+    if (!/^\d+$/.test(current.article)) return null;
+    const sameArticle = url => {
+      try {
+        const target = ref(new URL(url, doc.baseURI).href);
+        return target.market === 'wb' && target.article === current.article;
+      }
+      catch { return false; }
+    };
+    for (const script of doc.querySelectorAll('script[type="application/ld+json"]')) {
+      let data;
+      try { data = JSON.parse(script.textContent); } catch { continue; }
+      for (const root of [].concat(data || [])) {
+        for (const item of [root, ...([].concat(root?.['@graph'] || []))]) {
+          if (![].concat(item?.['@type'] || []).includes('Product')) continue;
+          const same = item.sku != null ? String(item.sku) === current.article : item.url && sameArticle(item.url);
+          const name = same && typeof item.name === 'string' && clean(item.name);
+          if (name) return {name, name_source: 'product_schema'};
+        }
+      }
+    }
+    const pageUrls = [doc.querySelector('link[rel="canonical"]')?.href, doc.querySelector('meta[property="og:url"]')?.content].filter(Boolean);
+    const ogTitle = doc.querySelector('meta[property="og:title"]')?.content;
+    for (const value of [ogTitle, doc.title]) {
+      if (!value || pageUrls.some(url => !sameArticle(url))) continue;
+      const sku = new RegExp(`(?:^|\\D)${current.article}(?!\\d)`);
+      const productPageTitle = sameArticle(doc.URL) && (value === ogTitle || /(?:[|–—-]\s*|на\s+)wildberries\s*$/iu.test(value));
+      if (!pageUrls.length && !sku.test(value) && !productPageTitle) continue;
+      const name = clean(value.replace(/\s+купить\s.*$/iu, '').replace(/\s*(?:[|–—-]\s*|\sна\s+)wildberries.*$/iu, '')
+        .replace(new RegExp(`\\s+(?:арт\\.?\\s*)?${current.article}\\s*$`, 'iu'), ''));
+      if (name) return {name, name_source: 'metadata'};
+    }
+    return null;
+  }
   function wbSeller(doc) {
     const sellers = new Set();
     for (const node of doc.querySelectorAll('a[href*="/seller/"]')) {
@@ -145,8 +192,8 @@
   }
   function visible(doc, current) {
     if (current.view === 'sold_out_search' || soldOut(doc, current)) return null;
-    const title = doc.querySelector('h1')?.innerText?.trim();
     if (current.market === 'ozon') {
+      const title = doc.querySelector('h1')?.innerText?.trim();
       if (!title) return null;
       const roots = doc.querySelectorAll('[data-widget="webPrice"]');
       if (roots.length !== 1) return null;
@@ -158,14 +205,17 @@
       }
     } else {
       const price = wbWalletPrice(doc);
-      const name = title || (/^\d+$/.test(current.article || '') ? current.article : '');
-      if (price !== null && name) return {kind: 'visible', name, name_source: title ? 'heading' : 'article', price, currency: 'RUB', price_kind: 'wb_wallet', seller: wbSeller(doc)};
+      if (price === null) return null;
+      const title = wbName(doc, current) || (/^\d+$/.test(current.article || '') && {name: current.article, name_source: 'article'});
+      if (title) return {kind: 'visible', ...title, price, currency: 'RUB', price_kind: 'wb_wallet', seller: wbSeller(doc)};
     }
     return null;
   }
   function diagnose(doc, current) {
     const matched = soldOut(doc, current) || visible(doc, current);
-    const titleFound = Boolean(doc.querySelector('h1')?.innerText?.trim());
+    const wbSource = matched?.name_source || (current.market === 'wb' && wbName(doc, current)?.name_source);
+    const titleSource = current.market === 'wb' ? (wbSource === 'article' ? null : wbSource) : (doc.querySelector('h1')?.innerText?.trim() ? 'heading' : null);
+    const titleFound = Boolean(titleSource);
     const cardPrices = current.market === 'wb' ? [...wbPriceValues(doc)] : [];
     const reason = matched ? null : current.market === 'wb'
       ? cardPrices.length > 1 ? 'На странице разные подтверждённые цены по WB Карте' : 'Цена по WB Карте не подтверждена'
@@ -180,7 +230,7 @@
         tag: node.tagName, className: String(node.className).slice(0, 300), prices: amounts(node.innerText || ''),
         visible: rendered(node), struck: struck(node, doc.documentElement), parsedPrice: cardAmount(node.innerText || '')
       })) : [],
-      titleFound, nameSource: matched?.name_source || (titleFound ? 'heading' : null), cardPrices, reasonCode, reason, matched,
+      titleFound, nameSource: matched?.name_source || titleSource || null, cardPrices, reasonCode, reason, matched,
       // No HTML, links, cookies, customer names or delivery addresses leave the page.
       roots: [...doc.querySelectorAll(selector)].slice(0, 5).map(root => ({
         className: String(root.className).slice(0, 200),

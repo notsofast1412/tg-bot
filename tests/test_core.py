@@ -357,6 +357,31 @@ class StoreTests(unittest.TestCase):
         self.store.edit_tag("#arton", 90000)
         self.assertEqual(self.store.product(self.pid)["threshold"], 25000)
 
+    def test_wb_recovers_legacy_rating_and_preserves_custom_names(self):
+        for i, (original, batch, edited, expected) in enumerate(
+            [
+                ("4,9", "", False, "Краска"),
+                ("4,8", "4,8", False, "4,8"),
+                ("4,7", "", True, "4,7"),
+                ("Моё название", "", False, "Моё название"),
+            ],
+            start=100,
+        ):
+            ref = parse_ref(str(i), "wb")
+            self.store.add([ref], batch, "#arton")
+            with self.store.db() as db:
+                pid = db.execute(
+                    "SELECT id FROM products WHERE article=?", (ref.article,)
+                ).fetchone()[0]
+                if not edited:
+                    db.execute("UPDATE products SET name=? WHERE id=?", (original, pid))
+            if edited:
+                self.store.edit(pid, original, "#arton", None, "", "", "")
+            self.store.record(pid, Snapshot(ref, ref.article, 66400), 0)
+            self.assertEqual(self.store.product(pid)["name"], original)
+            self.store.record(pid, Snapshot(ref, "Краска", 66400), 0)
+            self.assertEqual(self.store.product(pid)["name"], expected)
+
     def test_wrong_card_seller_and_invalid_prices_rejected(self):
         self.record(35000)
         with self.assertRaises(PriceError):
