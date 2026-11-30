@@ -229,7 +229,9 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
                 "UPDATE products SET issue='Нет цены', failures=1, status='Ошибка'"
             )
 
-    async def test_alerts_aggregate_200_errors_throttle_and_survive_restart(self):
+    async def test_alerts_start_at_200_and_survive_restart_without_periodic_repeats(
+        self,
+    ):
         self.seed_card_errors(199)
         self.store.failure(1, PriceError("Повторная ошибка"), 0)
         await self.control.alert(self.api)
@@ -249,11 +251,40 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(len(text), 4000)
         with patch("time.time", return_value=2000001801):
             await self.control.alert(self.api)
-        self.assertEqual(self.api.send.await_count, 2)
+        self.api.send.assert_awaited_once()
         self.store.enable(200, False)
-        with patch("time.time", return_value=2000004000):
+        self.store.enable(200, True)
+        await self.control.alert(self.api)
+        self.api.send.assert_awaited_once()
+
+    async def test_error_alert_steps_and_recovery_between_polls(self):
+        self.seed_card_errors(450)
+
+        async def observe(count):
+            with self.store.db() as db:
+                db.execute("UPDATE products SET enabled=(id<=?)", (count,))
             await self.control.alert(self.api)
-        self.assertEqual(self.api.send.await_count, 2)
+
+        for count in (200, 201, 299, 300, 310, 200, 151, 300, 399, 400, 450):
+            await observe(count)
+        self.assertEqual(self.api.send.await_count, 3)
+        for call, level in zip(self.api.send.await_args_list, (200, 300, 400)):
+            self.assertIn(f"— {level}\n", call.args[1])
+
+        # Hit 150 and return above 200 before the next Telegram poll.
+        with self.store.db() as db:
+            db.execute("UPDATE products SET enabled=0 WHERE id>150")
+        self.control = TelegramControl(Store(self.temp.name), self.control.vault)
+        await observe(399)
+        self.assertEqual(self.api.send.await_count, 4)
+        self.assertIn("— 399\n", self.api.send.await_args.args[1])
+        await observe(400)
+        self.assertEqual(self.api.send.await_count, 5)
+        await observe(149)
+        await observe(199)
+        self.assertEqual(self.api.send.await_count, 5)
+        await observe(200)
+        self.assertEqual(self.api.send.await_count, 6)
 
     async def test_sold_out_and_delivery_issues_do_not_count_toward_threshold(self):
         self.seed_card_errors(200)
@@ -282,7 +313,9 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
         with patch("time.time", return_value=2000000090):
             await self.control.alert(self.api)
         self.assertEqual(self.api.send.await_count, 2)
-        self.store.configure({"private_issue_hash": "", "private_issue_at": 0})
+        with self.store.db() as db:
+            db.execute("UPDATE products SET enabled=0 WHERE id>150")
+            db.execute("UPDATE products SET enabled=1")
         self.api.send.side_effect = TelegramError("Lost", uncertain=True)
         with patch("time.time", return_value=2000000100):
             with self.assertRaises(TelegramError):

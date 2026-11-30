@@ -32,7 +32,6 @@ KEYBOARD = {
     "is_persistent": True,
     "input_field_placeholder": "Выберите действие или введите команду",
 }
-CARD_ERROR_THRESHOLD = 200
 MENU_VERSION = "0.4.11"
 COMMANDS = [
     {"command": command, "description": description}
@@ -422,35 +421,21 @@ class TelegramControl:
         owner = self.owner()
         if not owner:
             return
-        issues = self.store.card_issues()
-        if len(issues) < CARD_ERROR_THRESHOLD:
-            if self.store.setting("private_issue_hash"):
-                self.store.configure({"private_issue_hash": ""})
+        alert = self.store.claim_card_alert(owner, int(time.time()))
+        if alert is None:
             return
-        now = int(time.time())
-        last = int(self.store.setting("private_issue_at", "0"))
-        digest = hashlib.sha256(
-            (str(owner) + "\n" + "\n".join(sorted(set(issues)))).encode()
-        ).hexdigest()
-        same = digest == self.store.setting("private_issue_hash")
-        if now - last < (1800 if same else 60):
-            return
-        # Claim before send; a lost response does not cause a burst of duplicate alerts.
-        self.store.configure({"private_issue_hash": digest, "private_issue_at": now})
+        count, examples, claim, previous = alert
         try:
             await api.send(
                 owner,
-                f"⚠️ PaintWatch: карточек с ошибками — {len(issues)}\n\n"
-                + "\n\n".join(issues[:6])
+                f"⚠️ PaintWatch: карточек с ошибками — {count}\n\n"
+                + "\n\n".join(examples)
                 + "\n\n/errors — подробности. Проверьте приложение и вкладки Chrome",
             )
         except TelegramError as error:
             if not error.uncertain:
-                self.store.configure(
-                    {
-                        "private_issue_hash": "",
-                        "private_issue_at": now + max(60, error.delay) - 60,
-                    }
+                self.store.retry_card_alert(
+                    owner, claim, previous, int(time.time()) + max(1, error.delay)
                 )
             raise
 
