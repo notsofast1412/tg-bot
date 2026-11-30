@@ -3,23 +3,62 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
-function popup(reply) {
+function popup(reply, {tabs, scripting} = {}) {
   const calls = [], saved = [], elements = {};
   for (const id of ['key', 'status', 'lightweight', 'autoCleanup', 'cleanup', 'connect', 'check', 'open', 'diagnose', 'report']) {
     elements[id] = {value: '', textContent: '', hidden: true, focus() {}, select() { this.selected = true; }};
   }
-  const context = vm.createContext({document: {getElementById: id => elements[id]},
-    chrome: {storage: {local: {get: async () => ({}), set: async value => {saved.push(JSON.parse(JSON.stringify(value)));}, remove: async key => {saved.push({removed: key});}}, onChanged: {addListener() {}}},
-      runtime: {sendMessage: async message => { calls.push(message); return reply; }}}});
+  const context = vm.createContext({URL, document: {getElementById: id => elements[id]},
+    chrome: {tabs, scripting, storage: {local: {get: async () => ({}), set: async value => {saved.push(JSON.parse(JSON.stringify(value)));}, remove: async key => {saved.push({removed: key});}}, onChanged: {addListener() {}}},
+      runtime: {getManifest: () => ({version: '0.4.13'}), sendMessage: async message => { calls.push(message); return reply; }}}});
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'extractor.js'), 'utf8'), context);
   vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'popup.js'), 'utf8'), context);
   return {elements, calls, saved};
 }
-test('diagnostic button requests a fresh report from the background and selects its text', async () => {
-  const e = popup({report_version: 1, market: 'wb', matched: {price: 26100, price_kind: 'wb_wallet'}, extension_version: '0.4.7'});
-  await e.elements.diagnose.onclick();
-  assert.equal(e.calls[0].type, 'paintwatch.diagnoseActive');
-  assert.equal(JSON.parse(e.elements.report.value).matched.price, 26100);
-  assert.equal(e.elements.report.selected, true);
+const wbUrl = 'https://www.wildberries.ru/catalog/1465812923/detail.aspx';
+test('Zephium diagnostics query the popup-bound active tab and target only that tab', async () => {
+  for (const tab of [{id: 81, url: wbUrl}, {id: 81}]) {
+    const calls = [];
+    const tabs = {query: async query => {
+      assert.deepEqual({...query}, {active: true, currentWindow: true});
+      return [tab];
+    }};
+    const scripting = {executeScript: async options => {
+      assert.equal(options.target.tabId, 81);
+      if (!tab.url && !calls.length) { calls.push('url'); return [{frameId: 0, result: wbUrl}]; }
+      if (options.files) { calls.push(options.files[0]); return [{frameId: 0}]; }
+      calls.push('report');
+      return [{frameId: 0, result: {article: '1465812923', matched: {price: 108500, price_kind: 'wb_wallet'}}}];
+    }};
+    const e = popup(undefined, {tabs, scripting});
+    await e.elements.diagnose.onclick();
+    assert.deepEqual(calls, [...(tab.url ? [] : ['url']), 'extractor.js', 'report']);
+    const report = JSON.parse(e.elements.report.value);
+    assert.equal(report.matched.price, 108500);
+    assert.equal(report.extension_version, '0.4.13');
+    assert.equal(e.elements.report.selected, true);
+    assert.deepEqual(e.calls, []); // Neither the worker nor the desktop app chooses the target.
+  }
+});
+test('diagnostics do not choose a different tab or inject into an unsupported page', async () => {
+  for (const result of [[], [{id: 1}, {id: 2}], [{id: -1}], [{id: 3, url: 'https://example.com/'}]]) {
+    let injections = 0;
+    const e = popup(undefined, {tabs: {query: async () => result},
+      scripting: {executeScript: async () => { injections++; }}});
+    await e.elements.diagnose.onclick();
+    assert.ok(JSON.parse(e.elements.report.value).error);
+    assert.equal(injections, 0);
+  }
+});
+test('diagnostics report denied host access and missing frame results', async () => {
+  for (const [executeScript, expected] of [
+    [async () => { throw Error('denied'); }, /не разрешил/],
+    [async () => [{frameId: 0}], /не вернул отчёт/]
+  ]) {
+    const e = popup(undefined, {tabs: {query: async () => [{id: 1, url: wbUrl}]}, scripting: {executeScript}});
+    await e.elements.diagnose.onclick();
+    assert.match(JSON.parse(e.elements.report.value).error, expected);
+  }
 });
 test('an undefined diagnostic response shows a recovery instruction', async () => {
   const e = popup(undefined);

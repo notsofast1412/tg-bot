@@ -39,26 +39,6 @@ async function api(path, body) {
     return data;
   } finally { clearTimeout(timer); }
 }
-async function diagnoseActiveTab() {
-  const [tab] = await chrome.tabs.query({active: true, currentWindow: true});
-  try { PaintWatchExtract.ref(tab?.url); }
-  catch { return {error: 'Откройте карточку WB или Ozon в активной вкладке браузера'}; }
-  try {
-    // Read using the current packaged extractor, even in a tab opened before extension update.
-    await chrome.scripting.executeScript({target: {tabId: tab.id}, files: ['extractor.js']});
-    const frames = await chrome.scripting.executeScript({target: {tabId: tab.id}, func: () => {
-      try {
-        const parser = globalThis.PaintWatchExtract;
-        return parser.diagnose(document, parser.ref(location.href));
-      } catch { return {error: 'Не удалось прочитать блок цены. Дождитесь загрузки карточки и повторите'}; }
-    }});
-    const data = frames.find(frame => frame.frameId === 0)?.result;
-    if (!data || typeof data !== 'object' || Array.isArray(data)) return {error: 'Браузер не вернул отчёт. Проверьте доступ расширения к этой площадке'};
-    return {...data, extension_version: chrome.runtime.getManifest().version};
-  } catch {
-    return {error: 'Chrome не разрешил чтение карточки. Проверьте доступ PaintWatch к сайту в настройках расширения'};
-  }
-}
 async function showStatus(status) {
   if (displayedStatus === status) return;
   await chrome.storage.local.set({status, updated: Date.now()});
@@ -297,10 +277,6 @@ chrome.alarms.onAlarm.addListener(alarm => { if (alarm.name === 'paintwatch') ti
 chrome.runtime.onInstalled.addListener(() => { chrome.alarms.create('paintwatch', {periodInMinutes: 0.5}); tick(); });
 chrome.runtime.onStartup.addListener(() => { chrome.alarms.create('paintwatch', {periodInMinutes: 0.5}); tick(); });
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
-  if (message.type === 'paintwatch.diagnoseActive') {
-    diagnoseActiveTab().then(reply).catch(() => reply({error: 'Не удалось получить активную вкладку. Откройте карточку WB или Ozon'}));
-    return true;
-  }
   if (message.type === 'paintwatch.connect') {
     chrome.storage.local.set({key: message.key.trim(), enabled: true}).then(async () => {
       chrome.alarms.create('paintwatch', {periodInMinutes: 0.5});
