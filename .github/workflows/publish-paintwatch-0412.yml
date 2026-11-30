@@ -1,0 +1,24 @@
+name: Publish PaintWatch 0.4.12 Windows test archive
+on:
+  push:
+    branches: [delivery/paintwatch-0.4.12-windows]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download the verified build and attach it to its prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          file=PaintWatch-0.4.12-Windows-x64.zip
+          gh api "repos/$GH_REPO/actions/artifacts/15367445054/zip" > "$file"
+          echo "6dc4e16d945a8461ddc7ba417ea09abb5ca6053aca6268dd3cd37e20c903232d  $file" | sha256sum -c -
+          gh release create paintwatch-0.4.12-test "$file" \
+            --target f0e88b4bc735fc45028f6b5ecd8d819bd884dc7e \
+            --prerelease --latest=false --title 'PaintWatch 0.4.12 для Windows x64 — тестовая сборка' \
+            --notes 'Распакуйте весь архив и запустите PaintWatch.exe. Личные уведомления об ошибках включаются при 200 карточках, затем с шагом 100. При снижении до 150 порог сбрасывается.'
