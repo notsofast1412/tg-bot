@@ -1,0 +1,24 @@
+name: Publish PaintWatch 0.4.16 Windows test archive
+on:
+  push:
+    branches: [delivery/paintwatch-0.4.16-windows]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download the verified build and attach it to its prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          file=PaintWatch-0.4.16-Windows-x64.zip
+          gh api "repos/$GH_REPO/actions/artifacts/15391939281/zip" > "$file"
+          echo "fbac7385350d2af63c0c9c78149a267150fec03319301b457945b2b41fe88072  $file" | sha256sum -c -
+          gh release create paintwatch-0.4.16-test "$file" \
+            --target 96132f2a8aa48fb62a29cce665b3ac70ef9daba3 \
+            --prerelease --latest=false --title 'PaintWatch 0.4.16 для Windows x64 — тестовая сборка' \
+            --notes 'В «Настройках» выберите браузер мониторинга и ссылок. Для Zephium обновите extension-Zephium, для Chrome и Edge загрузите extension. Алерты об ошибках разделены по площадкам. WB: 50, 150, 250 и далее, сброс при 25. Ozon: 200, 300, 400 и далее, сброс при 150. Распакуйте весь архив и запустите PaintWatch.exe под прежним пользователем Windows.'
