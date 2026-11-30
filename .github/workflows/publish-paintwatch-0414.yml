@@ -1,0 +1,24 @@
+name: Publish PaintWatch 0.4.14 Windows test archive
+on:
+  push:
+    branches: [delivery/paintwatch-0.4.14-windows]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download the verified build and attach it to its prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          file=PaintWatch-0.4.14-Windows-x64.zip
+          gh api "repos/$GH_REPO/actions/artifacts/15378734194/zip" > "$file"
+          echo "ce0474a8a1df03caf82ad670a81d866261254a615badaa97436597a3f85762f0  $file" | sha256sum -c -
+          gh release create paintwatch-0.4.14-test "$file" \
+            --target 7f8cb12977b391eb98829b4579321e6547f49a3b \
+            --prerelease --latest=false --title 'PaintWatch 0.4.14 для Windows x64 — тестовая сборка' \
+            --notes 'В карточке WB сообщение «Нет в наличии» рядом с кнопкой «В избранное» даёт статус «Товар закончился». Обновите приложение и расширение из папки extension до версии 0.4.12.'
