@@ -6,7 +6,7 @@ import re
 import secrets
 import time
 
-from .domain import TAGS, PriceError
+from .domain import CURRENT_PRICE_STATUSES, TAGS, PriceError
 
 CARD_ALERT_START = 200
 CARD_ALERT_STEP = 100
@@ -596,7 +596,7 @@ class Store:
             or not p["below"]
             or p["price"] is None
             or p["failures"]
-            or p["status"] not in ("Проверено", "Проверяется в Chrome")
+            or p["status"] not in CURRENT_PRICE_STATUSES
             or p["last_success"] is None
             or now - p["last_success"] > 900
         ):
@@ -749,7 +749,7 @@ class Store:
                 or not row["last_success"]
                 or now - row["last_success"] > 900
                 or row["current_failures"]
-                or row["current_status"] not in ("Проверено", "Проверяется в Chrome")
+                or row["current_status"] not in CURRENT_PRICE_STATUSES
             ):
                 return None
             db.execute(

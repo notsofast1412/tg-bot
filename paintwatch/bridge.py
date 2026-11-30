@@ -233,7 +233,7 @@ class BrowserBridge:
                 "UPDATE products SET last_attempt=?,status=? WHERE id=?",
                 (
                     now,
-                    "Проверяется в " + MONITOR_BROWSERS.get(browser, "браузере"),
+                    "Проверяется",
                     p["id"],
                 ),
             )

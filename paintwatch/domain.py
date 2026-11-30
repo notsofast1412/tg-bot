@@ -34,6 +34,9 @@ class Snapshot:
     available: bool | None = None
 
 
+# Existing databases can contain the browser-specific status from versions through 0.4.14.
+CURRENT_PRICE_STATUSES = ("Проверено", "Проверяется", "Проверяется в Chrome")
+
 TAGS = [
     ("#arton", 40000),
     ("#2arton", 75000),

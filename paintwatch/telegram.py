@@ -4,7 +4,7 @@ import re
 import time
 import httpx
 
-from .domain import display_time, rub
+from .domain import CURRENT_PRICE_STATUSES, display_time, rub
 
 
 class TelegramError(Exception):
@@ -132,7 +132,7 @@ async def deliver(store, vault):
                 continue
             if (
                 not event["last_success"]
-                or event["current_status"] not in ("Проверено", "Проверяется в Chrome")
+                or event["current_status"] not in CURRENT_PRICE_STATUSES
                 or event["current_failures"] != 0
                 or time.time() - event["last_success"] > 900
             ):

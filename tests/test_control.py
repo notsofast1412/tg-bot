@@ -329,7 +329,9 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
         self.store.configure({"monitoring": 1})
         with patch("time.time", return_value=self.control.started + 91):
             await self.control.alert(self.api)
-            self.assertIn("Chrome", self.control.execute("/errors"))
+            self.assertIn(
+                "не отвечает более 90 секунд", self.control.execute("/errors")
+            )
         self.api.send.assert_not_awaited()
 
     async def test_control_task_is_cancellable_during_a_pending_telegram_request(self):
