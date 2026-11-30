@@ -1,4 +1,5 @@
-import asyncio, queue, pathlib, tempfile
+import asyncio, queue, pathlib, tempfile, sys
+sys.stdout.reconfigure(encoding='utf-8')
 from unittest.mock import patch
 from playwright.async_api import async_playwright
 from paintwatch.store import Store
@@ -26,18 +27,22 @@ async def main():
     await ctx.route('https://www.wildberries.ru/**',lambda r:r.fulfill(content_type='text/html; charset=utf-8',body='<h1>Краска WB</h1><div class="price-block"><div><span class="mo-typography_colors_danger">350 ₽</span> с WB Кошельком</div><div>380 ₽ без WB Кошелька</div></div>'))
     bridge.start()
     with patch('paintwatch.bridge.open_normal_browser',launch):
-     await w.evaluate("chrome.storage.local.set({enabled:true,key:'dummy-browser-test',autoCleanup:false})")
-     await w.evaluate('tick()')
+     popup=await ctx.new_page()
+     await popup.goto('chrome-extension://ncfenelmdhpeekoobppeemhmlhgaopck/popup.html')
+     await popup.locator('#key').fill('dummy-browser-test')
+     await popup.locator('#connect').click()
+     await asyncio.sleep(.4)
+     print('Connected through popup:',await popup.locator('#status').inner_text(),flush=True)
      native=[]
      for _ in range(2):
       stage=await asyncio.to_thread(pending.get,True,10)
-      tab=await ctx.new_page();native.append(tab);await tab.goto(stage)
+      tab=await ctx.new_page();native.append(tab);await tab.goto(stage,wait_until="commit")
      for _ in range(150):
       if all(tab.is_closed() for tab in native):break
       await asyncio.sleep(.25)
      rows={p['market']:(p['price'],p['status']) for p in st.products()}
      print(rows,'temporary tabs closed:',[t.is_closed() for t in native],flush=True)
-     print('Worker status:',await w.evaluate("chrome.storage.local.get('status')"),flush=True)
+     print('Worker status:',await popup.locator('#status').inner_text(),flush=True)
      assert all(t.is_closed() for t in native) and rows['wb'][0]==35000 and rows['ozon'][0]==65500
    finally:
     bridge.close();await ctx.close()
