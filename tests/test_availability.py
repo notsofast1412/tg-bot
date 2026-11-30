@@ -126,6 +126,7 @@ class AvailabilityTests(unittest.TestCase):
             {"price": 35000},
             {"availability": "unknown"},
             {"evidence": "product_sold_out_heading"},
+            {"url": self.ref.url, "evidence": "wb_sold_out_purchase_panel"},
         ):
             with self.subTest(changes=changes):
                 self.store.request_scan()

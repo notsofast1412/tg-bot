@@ -255,14 +255,14 @@ class BrowserBridge:
                         "Цены похожих товаров на странице поиска не принимаются"
                     )
                 if payload.get("kind") == "sold_out":
-                    evidence = (
-                        "ozon_sold_out_search"
-                        if search_redirect and ref.market == "ozon"
-                        else "product_sold_out_heading"
-                    )
+                    evidence = ("product_sold_out_heading",)
+                    if search_redirect:
+                        evidence = ("ozon_sold_out_search",)
+                    elif ref.market == "wb":
+                        evidence += ("wb_sold_out_purchase_panel",)
                     if (
                         payload.get("availability") != "out_of_stock"
-                        or payload.get("evidence") != evidence
+                        or payload.get("evidence") not in evidence
                         or payload.get("price") is not None
                     ):
                         raise PriceError("Отсутствие товара не подтверждено")

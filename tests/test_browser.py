@@ -331,6 +331,81 @@ class BrowserSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.product(job["id"])["price"], 27800)
         self.assertEqual(len(requests), 1)
 
+    async def test_wb_sold_out_panel_replaces_error_and_ignores_variant_price(self):
+        ref = parse_ref("1461941246", "wb")
+        html = (
+            "<main><h1>Аэрозольная краска для граффити Easy 520мл синяя, 6 штук</h1>"
+            '<div role="tooltip"><span class="mo-typography_colors_danger">3 082 ₽</span></div>'
+            '<aside id="offer"></aside></main>'
+        )
+        await self.page.route(
+            "**/*",
+            lambda route: route.fulfill(
+                content_type="text/html; charset=utf-8", body=html
+            ),
+        )
+        await self.page.goto(ref.url)
+        await self.page.evaluate(
+            "window.chrome={runtime:{onMessage:{addListener:fn=>window.collectListener=fn}}}"
+        )
+        folder = Path(__file__).resolve().parent.parent / "extension"
+        for script in ("extractor.js", "content.js"):
+            await self.page.add_script_tag(path=str(folder / script))
+        self.store.add([ref], "Краска", "#arton")
+        pid = self.store.products()[0]["id"]
+        self.store.record(pid, Snapshot(ref, "Краска", 35000), 600)
+        self.store.failure(pid, PriceError("Старая ошибка"), 600)
+        self.store.request_scan()
+        bridge = BrowserBridge(self.store, "fixture")
+        job = bridge.job()
+        result = await self.page.evaluate(
+            """job => {
+                setTimeout(() => document.querySelector('#offer').innerHTML =
+                    '<div><h2>Нет в наличии</h2></div><div><button>В избранное</button></div><div>GRAFFITIMARKET</div>', 50);
+                return new Promise(resolve => collectListener({type:'paintwatch.collect',
+                    job:{...job,deadline:Date.now()+3000}}, {}, resolve));
+            }""",
+            job,
+        )
+        self.assertEqual(result["evidence"], "wb_sold_out_purchase_panel")
+        self.assertNotIn("price", result)
+        bridge.result({**result, "id": pid, "lease": job["lease"]})
+        product = self.store.product(pid)
+        self.assertEqual(product["status"], "Товар закончился")
+        self.assertEqual((product["issue"], product["failures"]), ("", 0))
+        self.assertIsNone(product["price"])
+        self.assertTrue(product["enabled"])
+        self.assertGreater(product["next_check"], product["last_success"])
+        self.assertEqual(len(self.store.history(pid)), 1)
+        self.assertFalse(
+            any(event["state"] == "pending" for event in self.store.queue())
+        )
+        self.assertEqual(bridge.status()["active"], 0)
+
+    async def test_wb_sold_out_requires_current_visible_unavailable_offer(self):
+        script = Path(__file__).resolve().parent.parent / "extension" / "extractor.js"
+        await self.page.add_script_tag(path=str(script))
+        sold = "<h2>Нет в наличии</h2><button>В избранное</button>"
+        for fragment in (
+            "<button>В избранное</button>",
+            "<p>Нет в наличии</p>",
+            f'<div role="tooltip">{sold}</div>',
+            f'<section class="recommendations">{sold}</section>',
+            f"<aside hidden>{sold}</aside>",
+            f'<aside><a href="/catalog/11/detail.aspx">{sold}</a></aside>',
+            f"<section><div>{sold}</div><button>Добавить в корзину</button></section>",
+            "<div><h2 hidden>Нет в наличии</h2><button>В избранное</button></div>",
+        ):
+            with self.subTest(fragment=fragment):
+                result = await self.page.evaluate(
+                    """fragment => {
+                        document.body.innerHTML = '<main><h1>Краска</h1>' + fragment + '</main>';
+                        return PaintWatchExtract.soldOut(document, {market:'wb', article:'1461941246'});
+                    }""",
+                    fragment,
+                )
+                self.assertIsNone(result)
+
     async def test_ozon_sold_out_search_redirect_reports_no_recommendation_price(self):
         ref = parse_ref("5517253050", "ozon")
         redirect = "https://www.ozon.ru/search/?deny_category_prediction=true&from_global=true&text=paint&product_id=5517253050"

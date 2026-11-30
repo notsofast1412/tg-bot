@@ -23,8 +23,8 @@
       const actual = parser.ref(location.href);
       if (actual.market !== job.market || actual.article !== job.article || actual.variant !== job.variant) return error('Открылась другая карточка');
       const soldOut = parser.soldOut(document, actual);
-      if (soldOut) return soldOut;
-      const visible = parser.visible(document, actual);
+      if (soldOut) return (actual.market === 'wb' && blocked()) || soldOut;
+      const visible = parser.visible(document, actual, soldOut);
       if (visible && (!job.seller || visible.seller) && !(current.market === 'wb' && current.variant)) {
         if (visible.name_source === 'article' && !allowArticle) return null;
         return visible;

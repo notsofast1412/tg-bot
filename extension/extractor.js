@@ -80,11 +80,13 @@
   function walletNodes(doc) {
     return [...doc.querySelectorAll(WB_CARD)];
   }
+  // Variant previews and recommendation cards can quote a different SKU on the same page.
+  const WB_SECONDARY = 'a[href*="/catalog/"], [role="tooltip"], [role="dialog"], [class*="tooltip" i], [class*="popover" i], .product-card, [class*="productCard--"], [class*="variantPreview" i], [class*="recommend" i], [class*="carousel" i], [class*="review" i]';
   function wbPriceValues(doc) {
     const found = new Set();
     for (const node of walletNodes(doc)) {
       const price = cardAmount(node.innerText || '');
-      if (price !== null && rendered(node) && !struck(node, doc.documentElement)) found.add(price);
+      if (price !== null && !node.closest(WB_SECONDARY) && rendered(node) && !struck(node, doc.documentElement)) found.add(price);
     }
     return found;
   }
@@ -169,6 +171,39 @@
     }
     return sellers.size === 1 ? [...sellers][0] : '';
   }
+  function wbSoldOutPanel(doc) {
+    const actions = 'button, [role="button"], a';
+    const unavailable = /^(?:нет в наличии|товара нет в наличии|товар закончился)$/iu;
+    const favoriteText = /^(?:в избранное|в избранном|добавить в избранное)$/iu;
+    const purchaseText = /^(?:в корзину|добавить в корзину|купить(?: сейчас| в один клик)?)$/iu;
+    const buyBox = '.product-page__order, .order-block, [class*="orderBlock" i], [class*="buyBlock" i], [data-testid="buy-box"]';
+    const normalize = value => (value || '').replace(/\s+/gu, ' ').trim();
+    const matchesText = (node, pattern) => {
+      const aria = node.getAttribute('aria-label');
+      return (pattern.test(normalize(node.textContent)) || pattern.test(normalize(aria))) &&
+        (pattern.test(normalize(node.innerText)) || pattern.test(normalize(aria))) &&
+        !node.closest('[hidden], [aria-hidden="true"]') && rendered(node);
+    };
+    const controls = [...doc.querySelectorAll(actions)];
+    for (const favorite of controls) {
+      if (!matchesText(favorite, favoriteText) || favorite.closest(WB_SECONDARY)) continue;
+      // Keep the status and favorite action together, below the product title and variant list.
+      for (let child = favorite; child.parentElement; child = child.parentElement) {
+        const panel = child.parentElement;
+        if (panel.matches('body, main, [role="main"], html') || panel.querySelector('a[href*="/catalog/"]') ||
+            [...panel.querySelectorAll('h1')].some(node => !matchesText(node, unavailable))) break;
+        const label = node => node && !node.closest(WB_SECONDARY + ',button,[role="button"],a') &&
+          !node.querySelector(actions) && matchesText(node, unavailable);
+        const besideAction = label(child.previousElementSibling);
+        if (!besideAction && !(panel.matches(buyBox) || panel.querySelector('a[href*="/seller/"]'))) continue;
+        if (!besideAction && ![...panel.querySelectorAll('h1,h2,h3,h4,[role="heading"],p,span,b,strong,div')].some(label)) continue;
+        // A purchasable main offer makes an isolated stock notice ambiguous.
+        return !controls.some(node => matchesText(node, purchaseText) && !node.closest(WB_SECONDARY) &&
+          !node.matches(':disabled,[aria-disabled="true"]'));
+      }
+    }
+    return false;
+  }
   function soldOut(doc, current) {
     const controls = 'a, [role="link"], button, [role="button"]';
     const isLabel = node => node && rendered(node) && !node.closest(controls) && !node.querySelector(controls) &&
@@ -187,11 +222,13 @@
       }
     } else if (isLabel(doc.querySelector('h1'))) {
       return {kind: 'sold_out', availability: 'out_of_stock', evidence: 'product_sold_out_heading'};
+    } else if (current.market === 'wb' && wbSoldOutPanel(doc)) {
+      return {kind: 'sold_out', availability: 'out_of_stock', evidence: 'wb_sold_out_purchase_panel'};
     }
     return null;
   }
-  function visible(doc, current) {
-    if (current.view === 'sold_out_search' || soldOut(doc, current)) return null;
+  function visible(doc, current, unavailable = soldOut(doc, current)) {
+    if (current.view === 'sold_out_search' || unavailable) return null;
     if (current.market === 'ozon') {
       const title = doc.querySelector('h1')?.innerText?.trim();
       if (!title) return null;
@@ -212,7 +249,7 @@
     return null;
   }
   function diagnose(doc, current) {
-    const matched = soldOut(doc, current) || visible(doc, current);
+    const matched = soldOut(doc, current) || visible(doc, current, null);
     const wbSource = matched?.name_source || (current.market === 'wb' && wbName(doc, current)?.name_source);
     const titleSource = current.market === 'wb' ? (wbSource === 'article' ? null : wbSource) : (doc.querySelector('h1')?.innerText?.trim() ? 'heading' : null);
     const titleFound = Boolean(titleSource);
