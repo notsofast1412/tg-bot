@@ -115,10 +115,11 @@ async function closeOwned(owned, key, force = false) {
   let tab;
   try { tab = await chrome.tabs.get(owned.id); }
   catch { /* Already closed. */ }
-  let same = false;
-  if (tab) {
+  const url = tab?.pendingUrl || tab?.url;
+  let same = Boolean(owned.stagingUrl && url === owned.stagingUrl);
+  if (tab && !same) {
     try {
-      const actual = PaintWatchExtract.ref(tab.pendingUrl || tab.url), expected = PaintWatchExtract.ref(owned.url);
+      const actual = PaintWatchExtract.ref(url), expected = PaintWatchExtract.ref(owned.url);
       same = actual.market === expected.market && actual.article === expected.article && actual.variant === expected.variant;
     } catch { /* Repurposed by the user. */ }
   }
@@ -204,8 +205,11 @@ async function cleanupBrowser(config) {
 }
 async function openJob(job, slot, deadline) {
   const epoch = cleanupEpoch;
-  const tab = await chrome.tabs.create({url: job.url, active: false});
-  const owned = {id: tab.id, url: job.url, key: `check_tab_${tab.id}`};
+  const {lightweight} = await chrome.storage.local.get('lightweight');
+  if (Date.now() >= deadline || epoch !== cleanupEpoch) throw new Error('Время проверки истекло');
+  const stagingUrl = lightweight === false ? null : chrome.runtime.getURL('idle.html') + '#check-' + crypto.randomUUID();
+  const tab = await chrome.tabs.create({url: stagingUrl || job.url, active: false});
+  const owned = {id: tab.id, url: job.url, stagingUrl, key: `check_tab_${tab.id}`};
   if (Date.now() >= deadline || epoch !== cleanupEpoch) {
     await closeOwned(owned, undefined, epoch !== cleanupEpoch);
     throw new Error('Время проверки истекло');
@@ -218,11 +222,14 @@ async function openJob(job, slot, deadline) {
   };
   await chrome.storage.session.set({[owned.key]: owned, owned});
   await stillLive();
-  const config = await chrome.storage.local.get('lightweight');
-  if (config.lightweight !== false) {
+  if (stagingUrl) {
     owned.mediaRule = await blockMedia(tab.id);
     await stillLive();
     await chrome.storage.session.set({[owned.key]: owned, owned});
+    const current = await chrome.tabs.get(tab.id);
+    if ((current.pendingUrl || current.url) !== stagingUrl) throw new Error('Проверочная вкладка была изменена');
+    await stillLive();
+    await chrome.tabs.update(tab.id, {url: job.url});
     await stillLive();
   }
   const navigationDeadline = Math.min(deadline, Date.now() + Math.min(12000, job.timeout_ms * 0.6));
@@ -274,9 +281,11 @@ async function tick() {
     const status = await api('/v1/status');
     if (status.protocol !== 2 || status.wb_price_kind !== 'wb_wallet' || status.availability_status !== true) throw new Error('Обновите приложение PaintWatch до версии 0.4.5');
     if (!status.monitoring) { await showStatus('Связь есть. Включите мониторинг в PaintWatch'); return; }
-    if (status.ready === 0) return;
-    for (let slot = 0; slot < Math.min(32, status.parallelism); slot++) {
+    const capacity = Math.min(32, status.parallelism);
+    let remaining = Math.min(status.ready ?? capacity, capacity - (status.active ?? 0));
+    for (let slot = 0; slot < capacity && remaining > 0; slot++) {
       if (active.has(slot)) continue;
+      remaining--;
       const task = runSlot(slot, client);
       active.set(slot, task);
       task.then(refill => { active.delete(slot); if (refill && !cleaning) schedule(0); }, () => { active.delete(slot); });

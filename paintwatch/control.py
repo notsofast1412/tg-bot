@@ -32,6 +32,7 @@ KEYBOARD = {
     "is_persistent": True,
     "input_field_placeholder": "Выберите действие или введите команду",
 }
+CARD_ERROR_THRESHOLD = 200
 MENU_VERSION = "0.4.11"
 COMMANDS = [
     {"command": command, "description": description}
@@ -116,16 +117,11 @@ class TelegramControl:
         return int(value) if value.isdigit() and int(value) > 0 else None
 
     def problems(self):
-        products = self.store.products()
-        issues = [
-            f"{p['market'].upper()} #{p['id']} {p['name'][:60]}: {p['issue'][:200]}"
-            for p in reversed(products)
-            if p["enabled"] and p["issue"]
-        ]
+        issues = self.store.card_issues()
         if (
             self.store.setting("monitoring", "0") == "1"
             or (self.bridge and self.bridge.status()["manual"])
-        ) and any(p["enabled"] for p in products):
+        ) and self.store.has_enabled_products():
             if (
                 self.store.setting("collector", "extension") == "extension"
                 and time.time()
@@ -426,9 +422,10 @@ class TelegramControl:
         owner = self.owner()
         if not owner:
             return
-        issues = self.problems()
-        if not issues:
-            self.store.configure({"private_issue_hash": ""})
+        issues = self.store.card_issues()
+        if len(issues) < CARD_ERROR_THRESHOLD:
+            if self.store.setting("private_issue_hash"):
+                self.store.configure({"private_issue_hash": ""})
             return
         now = int(time.time())
         last = int(self.store.setting("private_issue_at", "0"))
@@ -443,7 +440,7 @@ class TelegramControl:
         try:
             await api.send(
                 owner,
-                f"⚠️ PaintWatch: проблем {len(issues)}\n\n"
+                f"⚠️ PaintWatch: карточек с ошибками — {len(issues)}\n\n"
                 + "\n\n".join(issues[:6])
                 + "\n\n/errors — подробности. Проверьте приложение и вкладки Chrome",
             )

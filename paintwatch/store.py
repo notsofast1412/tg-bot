@@ -17,6 +17,7 @@ class Store:
         self.directory.mkdir(parents=True, exist_ok=True)
         self.path = self.directory / "prices.sqlite3"
         with self.db() as db:
+            db.execute("PRAGMA journal_mode=WAL")
             version = db.execute("PRAGMA user_version").fetchone()[0]
             if version not in (0, 1, 2, 3, 4):
                 raise RuntimeError("Эта база создана другой версией программы")
@@ -133,13 +134,23 @@ class Store:
     def db(self):
         connection = sqlite3.connect(self.path, timeout=10)
         connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA journal_mode=WAL")
         connection.execute("PRAGMA foreign_keys=ON")
         try:
             with connection:
                 yield connection
         finally:
             connection.close()
+
+    @contextmanager
+    def session(self, connection=None, *, immediate=False):
+        """Join the caller's transaction, or open a connection for a standalone call."""
+        if connection is not None:
+            yield connection
+            return
+        with self.db() as db:
+            if immediate:
+                db.execute("BEGIN IMMEDIATE")
+            yield db
 
     def setting(self, key, default=""):
         with self.db() as db:
@@ -148,12 +159,12 @@ class Store:
             ).fetchone()
             return row[0] if row else default
 
-    def settings(self, defaults):
+    def settings(self, defaults, *, connection=None):
         values = {key: str(value) for key, value in defaults.items()}
         if not values:
             return values
         placeholders = ",".join("?" for _ in values)
-        with self.db() as db:
+        with self.session(connection) as db:
             values.update(
                 db.execute(
                     f"SELECT key,value FROM settings WHERE key IN ({placeholders})",
@@ -197,8 +208,8 @@ class Store:
             )
             return db.execute("SELECT COUNT(*) FROM manual_checks").fetchone()[0]
 
-    def manual_request(self, pid):
-        with self.db() as db:
+    def manual_request(self, pid, *, connection=None):
+        with self.session(connection) as db:
             row = db.execute(
                 "SELECT request FROM manual_checks WHERE product_id=?", (pid,)
             ).fetchone()
@@ -220,8 +231,24 @@ class Store:
                 )
             ]
 
-    def product(self, pid):
+    def has_enabled_products(self):
         with self.db() as db:
+            return (
+                db.execute("SELECT 1 FROM products WHERE enabled=1 LIMIT 1").fetchone()
+                is not None
+            )
+
+    def card_issues(self):
+        with self.db() as db:
+            return [
+                f"{row['market'].upper()} #{row['id']} {row['name'][:60]}: {row['issue'][:200]}"
+                for row in db.execute(
+                    "SELECT id,market,name,issue FROM products WHERE enabled=1 AND issue<>'' ORDER BY id"
+                )
+            ]
+
+    def product(self, pid, *, connection=None):
+        with self.session(connection) as db:
             row = db.execute(
                 "SELECT p.*,COALESCE(p.custom_threshold,t.threshold) threshold FROM products p JOIN tags t ON t.name=p.tag WHERE p.id=?",
                 (pid,),
@@ -325,9 +352,8 @@ class Store:
                     (interval,),
                 )
 
-    def cooldown(self, market, until, reason):
-        with self.db() as db:
-            db.execute("BEGIN IMMEDIATE")
+    def cooldown(self, market, until, reason, *, connection=None):
+        with self.session(connection, immediate=True) as db:
             current = dict(
                 db.execute(
                     "SELECT key,value FROM settings WHERE key IN (?,?)",
@@ -374,10 +400,9 @@ class Store:
             )
             db.execute("UPDATE products SET next_check=0 WHERE id=?", (pid,))
 
-    def record(self, pid, snapshot, interval, now=None):
+    def record(self, pid, snapshot, interval, now=None, *, connection=None):
         now = int(time.time()) if now is None else now
-        with self.db() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self.session(connection, immediate=True) as db:
             row = db.execute(
                 "SELECT p.*,COALESCE(p.custom_threshold,t.threshold) threshold FROM products p JOIN tags t ON t.name=p.tag WHERE id=?",
                 (pid,),
@@ -501,9 +526,9 @@ class Store:
         )
         db.execute("UPDATE products SET generation=? WHERE id=?", (generation, pid))
 
-    def failure(self, pid, error, interval, now=None):
+    def failure(self, pid, error, interval, now=None, *, connection=None):
         now = int(time.time()) if now is None else now
-        with self.db() as db:
+        with self.session(connection) as db:
             p = db.execute(
                 "SELECT failures FROM products WHERE id=?", (pid,)
             ).fetchone()
@@ -538,7 +563,7 @@ class Store:
                 )
             ]
 
-    def queue(self, *, states=None, limit=None):
+    def queue(self, *, states=None, limit=None, due_at=None):
         query = "SELECT o.*,p.name,p.url,p.tag,p.market,p.price current_price,p.status current_status,p.failures current_failures,p.last_success,p.last_attempt,p.enabled,p.below,p.generation current_generation,COALESCE(p.custom_threshold,t.threshold) current_threshold FROM outbox o JOIN products p ON p.id=o.product_id JOIN tags t ON t.name=p.tag"
         params = []
         if states is not None:
@@ -546,6 +571,9 @@ class Store:
                 return []
             query += " WHERE o.state IN (" + ",".join("?" for _ in states) + ")"
             params.extend(states)
+        if due_at is not None:
+            query += (" AND " if states else " WHERE ") + "o.next_try<=?"
+            params.append(due_at)
         query += " ORDER BY o.id DESC"
         if limit is not None:
             query += " LIMIT ?"

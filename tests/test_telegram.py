@@ -1,11 +1,11 @@
 import json
 import tempfile
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 
-from paintwatch.domain import Snapshot, parse_ref
+from paintwatch.domain import PriceError, Snapshot, parse_ref
 from paintwatch.platform import SecretStore
 from paintwatch.store import Store
 from paintwatch.telegram import Telegram, TelegramError, deliver, notification
@@ -197,6 +197,26 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(error.exception.delay, 73)
         self.assertFalse(error.exception.uncertain)
         await api.close()
+
+    async def test_empty_deferred_and_stale_queues_skip_credentials_and_client(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(directory)
+            store.configure({"chat_id": "-1001"})
+            vault = Mock()
+            with patch("paintwatch.telegram.Telegram") as client:
+                await deliver(store, vault)
+                ref = parse_ref("196525150", "ozon")
+                store.add([ref], "Paint", "#arton")
+                pid = store.products()[0]["id"]
+                store.record(pid, Snapshot(ref, "Paint", 35000), 0)
+                event = store.queue()[0]["id"]
+                store.delivery(event, "blocked", "retry later", delay=600)
+                await deliver(store, vault)
+                store.delivery(event, "pending")
+                store.failure(pid, PriceError("Нет цены"), 0)
+                await deliver(store, vault)
+                vault.read.assert_not_called()
+                client.assert_not_called()
 
     async def test_notification_delivery_durable_and_not_duplicated(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -1,4 +1,5 @@
 from contextlib import contextmanager
+import sqlite3
 import tempfile
 import time
 import unittest
@@ -128,6 +129,28 @@ class PerformanceTests(unittest.TestCase):
         bridge.result(
             {"id": job["id"], "lease": job["lease"], "url": job["url"], **payload}
         )
+
+    def test_bridge_uses_one_connection_and_rolls_back_partial_results(self):
+        self.store.add([parse_ref("1", "ozon")], "", "#arton")
+        self.store.configure({"monitoring": 1})
+        bridge = BrowserBridge(self.store, "fixture")
+        with patch(
+            "paintwatch.store.sqlite3.connect", wraps=sqlite3.connect
+        ) as connect:
+            bridge.status()
+            self.assertEqual(connect.call_count, 1)
+            job = bridge.job()
+            self.assertEqual(connect.call_count, 2)
+            with patch.object(
+                bridge, "release", side_effect=RuntimeError("interrupted")
+            ):
+                with self.assertRaises(RuntimeError):
+                    self.result(bridge, job, error="unknown price")
+            self.assertEqual(connect.call_count, 3)
+            self.result(bridge, job, error="unknown price")
+            self.assertEqual(connect.call_count, 4)
+        self.assertEqual(self.store.product(job["id"])["failures"], 1)
+        self.assertEqual(bridge.status()["active"], 0)
 
     def test_all_621_products_are_visited_fairly_with_six_slots_and_zero_interval(self):
         self.store.add(

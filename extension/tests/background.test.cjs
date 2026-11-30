@@ -6,7 +6,7 @@ const vm = require('node:vm');
 const {webcrypto: crypto} = require('node:crypto');
 const {FakeClock, flush} = require('./fake_clock.cjs');
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-function environment({monitoring = true, existing, count = 1, parallelism = 1, hold = false, stale = false, timeout = 1000, clock, local: initialLocal = {}} = {}) {
+function environment({ready, monitoring = true, existing, count = 1, parallelism = 1, hold = false, stale = false, timeout = 1000, clock, local: initialLocal = {}} = {}) {
   const calls = [], created = [], changed = [], closed = [], pending = [], ruleUpdates = [], rules = new Map(), documents = new Map(), tabs = new Map();
   const local = {key: 'fixture', enabled: true, ...initialLocal}, session = {};
   let reads = 0, nextTabId = 2, onMessage;
@@ -24,7 +24,7 @@ function environment({monitoring = true, existing, count = 1, parallelism = 1, h
     fetch: async (url, options) => {
       assert.equal(new URL(url).origin, 'http://127.0.0.1:18765');
       calls.push({url, body: options.body ? JSON.parse(options.body) : null});
-      const data = url.endsWith('/status') ? {protocol: 2, monitoring, parallelism, wb_price_kind: 'wb_wallet', availability_status: true} : url.endsWith('/next') ? {job: jobs.shift() || null} : {ok: true};
+      const data = url.endsWith('/status') ? {protocol: 2, ready, monitoring, parallelism, wb_price_kind: 'wb_wallet', availability_status: true} : url.endsWith('/next') ? {job: jobs.shift() || null} : {ok: true};
       return {ok: true, json: async () => data};
     },
     chrome: {
@@ -95,13 +95,13 @@ test('paused desktop does not navigate or ask for a new job', async () => {
 test('a tab repurposed by the user is not reloaded or replaced', async () => {
   const e = environment({existing: 'https://example.com/'});
   await e.context.tick(); await e.settle();
-  assert.equal(e.created.length, 1); assert.equal(e.changed.length, 0);
+  assert.equal(e.created.length, 1); assert.ok(!e.changed.some(([id]) => id === 1));
   assert.ok(e.tabs.has(1)); assert.ok(!e.closed.includes(1));
 });
 test('old checker tabs are cleaned on upgrade and new temporary tabs close after reading', async () => {
   const e = environment({existing: 'https://www.ozon.ru/product/1/', stale: true});
   await e.context.tick(); await e.settle();
-  assert.equal(e.created.length, 1); assert.equal(e.changed.length, 0);
+  assert.equal(e.created.length, 1); assert.ok(!e.changed.some(([id]) => id === 1));
   assert.equal(e.closed.length, 2);
   assert.equal(e.tabs.size, 0);
   assert.equal(e.calls.filter(c => c.url.endsWith('/result')).length, 1);
@@ -219,11 +219,10 @@ test('desktop fetch failure explains the loopback connection and does not expose
 });
 test('a sold-out Ozon search redirect reports availability and closes the same owned tab', async () => {
   const e = environment();
-  const create = e.context.chrome.tabs.create;
-  e.context.chrome.tabs.create = async options => {
-    const tab = await create(options);
-    e.tabs.set(tab.id, {id: tab.id, url: 'https://www.ozon.ru/search/?text=paint&product_id=1'});
-    return tab;
+  const update = e.context.chrome.tabs.update;
+  e.context.chrome.tabs.update = async (id, options) => {
+    await update(id, options);
+    e.tabs.set(id, {id, url: 'https://www.ozon.ru/search/?text=paint&product_id=1'});
   };
   const send = e.context.chrome.tabs.sendMessage;
   e.context.chrome.tabs.sendMessage = async (id, message) => message.type === 'paintwatch.ready' ? send(id, message) : {
@@ -544,4 +543,32 @@ test('checker cleanup also recognizes the pending product URL before navigation 
   e.tabs.set(id, {id, url: '', pendingUrl: 'https://www.ozon.ru/product/1/'});
   e.pending.shift()(); await e.settle();
   assert.equal(e.tabs.size, 0); assert.deepEqual(e.closed, [id]);
+});
+
+test('a single ready job uses the next free slot even when slot zero is busy', async () => {
+  const e = environment({ready: 1, parallelism: 12, count: 3, hold: true});
+  await e.context.tick(); await flush();
+  await e.context.tick(); await flush();
+  assert.deepEqual(e.calls.filter(c => c.url.endsWith('/next')).map(c => c.body.slot), [0, 1]);
+  for (const release of e.pending.splice(0)) release();
+  await e.settle();
+});
+
+test('media blocking is active before product navigation and failed setup closes staging', async () => {
+  for (const fail of [false, true]) {
+    const e = environment();
+    const update = e.context.chrome.tabs.update;
+    e.context.chrome.tabs.update = async (id, options) => {
+      assert.ok([...e.rules.values()].some(rule => rule.condition.tabIds.includes(id)));
+      await update(id, options);
+    };
+    if (fail) e.context.chrome.declarativeNetRequest.updateSessionRules = async () => { throw Error('rule failure'); };
+    await e.context.tick(); await e.settle();
+    assert.match(e.created[0].url, /idle.html#check-/);
+    assert.equal(e.changed.length, fail ? 0 : 1);
+    assert.equal(e.tabs.size, 0);
+    assert.equal(e.rules.size, 0);
+    const result = e.calls.find(c => c.url.endsWith('/result')).body;
+    assert.equal(fail ? result.error : result.kind, fail ? 'rule failure' : 'visible');
+  }
 });

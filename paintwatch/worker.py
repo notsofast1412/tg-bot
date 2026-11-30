@@ -114,11 +114,19 @@ class Worker:
                                 f"Не удалось выполнить действие ({type(error).__name__})"
                             )
                         )
-                interval = self.store.interval()
+                settings = self.store.settings(
+                    {
+                        "interval": "600",
+                        "monitoring": "0",
+                        "collector": "extension",
+                        "last_backup": "0",
+                    }
+                )
                 if (
-                    self.store.setting("monitoring", "0") == "1"
-                    and self.store.setting("collector", "extension") == "playwright"
+                    settings["monitoring"] == "1"
+                    and settings["collector"] == "playwright"
                 ):
+                    interval = max(0, int(settings["interval"]))
                     for p in self.store.products():
                         if (
                             self.stop_requested.is_set()
@@ -166,7 +174,7 @@ class Worker:
                     and self.store.setting("monitoring", "0") == "1"
                 ):
                     await deliver(self.store, self.vault)
-                if time.time() - int(self.store.setting("last_backup", "0")) >= 86400:
+                if time.time() - int(settings["last_backup"]) >= 86400:
                     self.store.backup()
                     self.store.configure({"last_backup": int(time.time())})
                 await asyncio.sleep(0.5)

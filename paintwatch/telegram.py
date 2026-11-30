@@ -113,23 +113,15 @@ def notification(event):
 
 
 async def deliver(store, vault):
+    events = store.queue(states=("pending", "blocked"), due_at=int(time.time()))
+    if not events:
+        return
     chat_id = store.setting("chat_id")
     if not chat_id:
         return
+    api = None
     try:
-        token = vault.read()
-        if not token:
-            return
-        api = Telegram(token, store=store)
-    except (ValueError, RuntimeError):
-        return
-    try:
-        for event in reversed(store.queue(states=("pending", "blocked"))):
-            if (
-                event["state"] not in ("pending", "blocked")
-                or event["next_try"] > time.time()
-            ):
-                continue
+        for event in reversed(events):
             if (
                 not event["enabled"]
                 or not event["below"]
@@ -145,6 +137,14 @@ async def deliver(store, vault):
                 or time.time() - event["last_success"] > 900
             ):
                 continue
+            if api is None:
+                try:
+                    token = vault.read()
+                    if not token:
+                        return
+                    api = Telegram(token, store=store)
+                except (ValueError, RuntimeError):
+                    return
             try:
                 # Failure before sendMessage is safe to retry.
                 await api.call("getMe")
@@ -172,4 +172,5 @@ async def deliver(store, vault):
             await asyncio.sleep(3)
             break
     finally:
-        await api.close()
+        if api is not None:
+            await api.close()

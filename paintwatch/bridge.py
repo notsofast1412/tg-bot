@@ -40,17 +40,18 @@ class BrowserBridge:
 
     def status(self):
         now = int(time.time())
-        settings = self.store.settings(
-            {
-                "monitoring": "0",
-                "parallelism": "4",
-                "cooldown_ozon": "0",
-                "cooldown_wb": "0",
-            }
-        )
-        capacity = max(1, min(32, int(settings["parallelism"])))
-        monitoring = settings["monitoring"] == "1"
         with self.store.db() as db:
+            settings = self.store.settings(
+                {
+                    "monitoring": "0",
+                    "parallelism": "4",
+                    "cooldown_ozon": "0",
+                    "cooldown_wb": "0",
+                },
+                connection=db,
+            )
+            capacity = max(1, min(32, int(settings["parallelism"])))
+            monitoring = settings["monitoring"] == "1"
             active = db.execute(
                 "SELECT COUNT(*) FROM check_jobs WHERE expires>?", (now,)
             ).fetchone()[0]
@@ -116,7 +117,7 @@ class BrowserBridge:
             raise ValueError("Неверный клиент")
         if type(slot) is not int or not 0 <= slot < 32:
             raise ValueError("Неверный слот")
-        with self.lock:
+        with self.lock, self.store.session(immediate=True) as db:
             now = int(time.time())
             settings = self.store.settings(
                 {
@@ -127,91 +128,87 @@ class BrowserBridge:
                     "cooldown_ozon": "0",
                     "cooldown_wb": "0",
                     "wb_dest": "-1257786",
-                }
+                },
+                connection=db,
             )
             interval = max(0, int(settings["interval"]))
             timeout = max(1, min(120, int(settings["check_timeout"])))
-            with self.store.db() as db:
-                expired = db.execute(
-                    "SELECT product_id,payload FROM check_jobs WHERE expires<=?", (now,)
-                ).fetchall()
-                db.execute("DELETE FROM check_jobs WHERE expires<=?", (now,))
+            expired = db.execute(
+                "SELECT product_id,payload FROM check_jobs WHERE expires<=?", (now,)
+            ).fetchall()
             for old in expired:
-                request = self.store.manual_request(old["product_id"])
+                request = self.store.manual_request(old["product_id"], connection=db)
                 self.store.failure(
                     old["product_id"],
                     PriceError("Расширение не завершило проверку карточки"),
                     interval,
+                    connection=db,
                 )
-                self.release(old["product_id"], request)
+                self.release(db, old["product_id"], request)
                 self.timing(json.loads(old["payload"]), False)
             monitoring = settings["monitoring"] == "1"
             capacity = max(1, min(32, int(settings["parallelism"])))
             cooldowns = {m: int(settings[f"cooldown_{m}"]) for m in ("wb", "ozon")}
-            with self.store.db() as db:
-                db.execute("BEGIN IMMEDIATE")
-                if (
-                    slot >= capacity
-                    or db.execute("SELECT COUNT(*) FROM check_jobs").fetchone()[0]
-                    >= capacity
-                    or db.execute(
-                        "SELECT 1 FROM check_jobs WHERE client=? AND slot=?",
-                        (client, slot),
-                    ).fetchone()
-                ):
-                    return None
-                p = db.execute(
-                    "SELECT * FROM products WHERE enabled=1 AND ((? AND next_check<=?) OR id IN (SELECT product_id FROM manual_checks)) "
-                    "AND id NOT IN (SELECT product_id FROM check_jobs) "
-                    "AND ((market='ozon' AND ?<=?) OR (market='wb' AND ?<=?)) "
-                    "ORDER BY (id IN (SELECT product_id FROM manual_checks)) DESC,next_check,COALESCE((SELECT MAX(id) FROM checks WHERE product_id=products.id),0),id LIMIT 1",
-                    (
-                        int(monitoring),
-                        now,
-                        cooldowns["ozon"],
-                        now,
-                        cooldowns["wb"],
-                        now,
-                    ),
+            if (
+                slot >= capacity
+                or db.execute("SELECT COUNT(*) FROM check_jobs").fetchone()[0]
+                >= capacity
+                or db.execute(
+                    "SELECT 1 FROM check_jobs WHERE client=? AND slot=?",
+                    (client, slot),
                 ).fetchone()
-                if not p:
-                    return None
-                job = {
-                    k: p[k]
-                    for k in ("id", "market", "article", "variant", "url", "seller")
-                }
-                job.update(
-                    lease=secrets.token_urlsafe(24),
-                    expires=now + timeout + 15,
-                    timeout_ms=timeout * 1000,
-                    created_at=time.time(),
-                    price_kind="wb_wallet" if p["market"] == "wb" else "ozon_card",
-                    wb_dest=settings["wb_dest"],
-                )
-                db.execute(
-                    "INSERT INTO check_jobs VALUES(?,?,?,?,?,?)",
-                    (
-                        p["id"],
-                        job["lease"],
-                        job["expires"],
-                        client,
-                        slot,
-                        json.dumps(job),
-                    ),
-                )
-                db.execute(
-                    "UPDATE products SET last_attempt=?,status='Проверяется в Chrome' WHERE id=?",
-                    (now, p["id"]),
-                )
-                return job
+            ):
+                return None
+            p = db.execute(
+                "SELECT * FROM products WHERE enabled=1 AND ((? AND next_check<=?) OR id IN (SELECT product_id FROM manual_checks)) "
+                "AND id NOT IN (SELECT product_id FROM check_jobs) "
+                "AND ((market='ozon' AND ?<=?) OR (market='wb' AND ?<=?)) "
+                "ORDER BY (id IN (SELECT product_id FROM manual_checks)) DESC,next_check,COALESCE((SELECT MAX(id) FROM checks WHERE product_id=products.id),0),id LIMIT 1",
+                (
+                    int(monitoring),
+                    now,
+                    cooldowns["ozon"],
+                    now,
+                    cooldowns["wb"],
+                    now,
+                ),
+            ).fetchone()
+            if not p:
+                return None
+            job = {
+                k: p[k] for k in ("id", "market", "article", "variant", "url", "seller")
+            }
+            job.update(
+                lease=secrets.token_urlsafe(24),
+                expires=now + timeout + 15,
+                timeout_ms=timeout * 1000,
+                created_at=time.time(),
+                price_kind="wb_wallet" if p["market"] == "wb" else "ozon_card",
+                wb_dest=settings["wb_dest"],
+            )
+            db.execute(
+                "INSERT INTO check_jobs VALUES(?,?,?,?,?,?)",
+                (
+                    p["id"],
+                    job["lease"],
+                    job["expires"],
+                    client,
+                    slot,
+                    json.dumps(job),
+                ),
+            )
+            db.execute(
+                "UPDATE products SET last_attempt=?,status='Проверяется в Chrome' WHERE id=?",
+                (now, p["id"]),
+            )
+            return job
 
     def result(self, payload):
-        with self.lock:
-            with self.store.db() as db:
-                row = db.execute(
-                    "SELECT payload FROM check_jobs WHERE product_id=?",
-                    (payload.get("id"),),
-                ).fetchone()
+        with self.lock, self.store.session(immediate=True) as db:
+            row = db.execute(
+                "SELECT payload FROM check_jobs WHERE product_id=?",
+                (payload.get("id"),),
+            ).fetchone()
             job = json.loads(row[0]) if row else None
             if (
                 not job
@@ -220,15 +217,18 @@ class BrowserBridge:
                 or time.time() > job["expires"]
             ):
                 raise ValueError("Задание устарело или уже обработано")
-            request = self.store.manual_request(job["id"])
-            p = self.store.product(job["id"])
-            interval = self.store.interval()
+            request = self.store.manual_request(job["id"], connection=db)
+            p = self.store.product(job["id"], connection=db)
+            settings = self.store.settings(
+                {"interval": "600", "monitoring": "0"}, connection=db
+            )
+            interval = max(0, int(settings["interval"]))
             if (
                 not p
                 or not p["enabled"]
-                or (self.store.setting("monitoring", "0") != "1" and not request)
+                or (settings["monitoring"] != "1" and not request)
             ):
-                self.release(job["id"], request)
+                self.release(db, job["id"], request)
                 return
             successful = False
             try:
@@ -309,34 +309,35 @@ class BrowserBridge:
                         raise PriceError("Название карточки не подтверждено")
                 else:
                     raise PriceError("Расширение не подтвердило источник цены")
-                self.store.record(p["id"], snapshot, interval)
+                self.store.record(p["id"], snapshot, interval, connection=db)
                 successful = snapshot.price is not None or snapshot.available is False
             except PriceError as error:
-                self.store.failure(p["id"], error, interval)
+                self.store.failure(p["id"], error, interval, connection=db)
                 if error.code in ("access", "rate_limit"):
                     self.store.cooldown(
                         p["market"],
                         int(time.time()) + max(60, error.retry_after),
                         error.code,
+                        connection=db,
                     )
             except (ValueError, TypeError, KeyError, AttributeError):
                 self.store.failure(
                     p["id"],
                     PriceError("Расширение передало неподтверждённую структуру данных"),
                     interval,
+                    connection=db,
                 )
-            finally:
-                self.release(job["id"], request)
-                self.timing(job, successful)
+            self.release(db, job["id"], request)
+            self.timing(job, successful)
 
-    def release(self, pid, request=None):
-        with self.store.db() as db:
-            db.execute("DELETE FROM check_jobs WHERE product_id=?", (pid,))
-            if request:
-                db.execute(
-                    "DELETE FROM manual_checks WHERE product_id=? AND request=?",
-                    (pid, request),
-                )
+    @staticmethod
+    def release(db, pid, request=None):
+        db.execute("DELETE FROM check_jobs WHERE product_id=?", (pid,))
+        if request:
+            db.execute(
+                "DELETE FROM manual_checks WHERE product_id=? AND request=?",
+                (pid, request),
+            )
 
     def start(self):
         bridge = self

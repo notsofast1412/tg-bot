@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, patch
 
 from paintwatch.bridge import BrowserBridge
 from paintwatch.control import BUTTONS, COMMANDS, KEYBOARD, TelegramControl
-from paintwatch.domain import PriceError, parse_ref
+from paintwatch.domain import PriceError, Snapshot, parse_ref
 from paintwatch.platform import SecretStore
 from paintwatch.store import Store
 from paintwatch.telegram import TelegramError
@@ -220,10 +220,23 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(command=command), self.assertRaises(ValueError):
                 self.control.execute(command)
 
+    def seed_card_errors(self, count):
+        self.store.add(
+            [parse_ref(str(n), "ozon") for n in range(1, count + 1)], "", "#arton"
+        )
+        with self.store.db() as db:
+            db.execute(
+                "UPDATE products SET issue='Нет цены', failures=1, status='Ошибка'"
+            )
+
     async def test_alerts_aggregate_200_errors_throttle_and_survive_restart(self):
-        self.store.add([parse_ref(str(n), "ozon") for n in range(1, 201)], "", "#arton")
-        for p in self.store.products():
-            self.store.failure(p["id"], PriceError("Нет цены"), 0)
+        self.seed_card_errors(199)
+        self.store.failure(1, PriceError("Повторная ошибка"), 0)
+        await self.control.alert(self.api)
+        self.api.send.assert_not_awaited()
+        self.assertIn("199", self.control.execute("/errors"))
+        self.store.add([parse_ref("200", "ozon")], "", "#arton")
+        self.store.failure(200, PriceError("Нет цены"), 0)
         with patch("time.time", return_value=2000000000):
             await self.control.alert(self.api)
             await TelegramControl(self.store, SecretStore(self.temp.name)).alert(
@@ -237,12 +250,27 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
         with patch("time.time", return_value=2000001801):
             await self.control.alert(self.api)
         self.assertEqual(self.api.send.await_count, 2)
+        self.store.enable(200, False)
+        with patch("time.time", return_value=2000004000):
+            await self.control.alert(self.api)
+        self.assertEqual(self.api.send.await_count, 2)
+
+    async def test_sold_out_and_delivery_issues_do_not_count_toward_threshold(self):
+        self.seed_card_errors(200)
+        ref = parse_ref("1", "ozon")
+        self.store.record(1, Snapshot(ref, "Paint", None, available=False), 0)
+        with self.store.db() as db:
+            db.execute(
+                "INSERT INTO outbox(product_id,generation,price,threshold,created_at,state,error) VALUES(1,1,100,200,0,'uncertain','Сбой доставки')"
+            )
+        await self.control.alert(self.api)
+        self.api.send.assert_not_awaited()
+        self.assertEqual(len(self.control.problems()), 200)
 
     async def test_rejected_private_alert_retries_but_lost_response_is_not_blindly_retried(
         self,
     ):
-        self.store.add([parse_ref("1", "ozon")], "", "#arton")
-        self.store.failure(self.store.products()[0]["id"], PriceError("No price"), 0)
+        self.seed_card_errors(200)
         self.api.send.side_effect = TelegramError("Rejected", delay=90)
         with patch("time.time", return_value=2000000000):
             with self.assertRaises(TelegramError):
@@ -263,12 +291,13 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
             await self.control.alert(self.api)
         self.assertEqual(self.api.send.await_count, 3)
 
-    async def test_extension_loss_alert_is_detected_without_product_failures(self):
+    async def test_extension_loss_is_visible_on_demand_without_a_private_alert(self):
         self.store.add([parse_ref("1", "ozon")], "", "#arton")
         self.store.configure({"monitoring": 1})
         with patch("time.time", return_value=self.control.started + 91):
             await self.control.alert(self.api)
-        self.assertIn("Chrome", self.api.send.call_args.args[1])
+            self.assertIn("Chrome", self.control.execute("/errors"))
+        self.api.send.assert_not_awaited()
 
     async def test_control_task_is_cancellable_during_a_pending_telegram_request(self):
         vault = self.control.vault
