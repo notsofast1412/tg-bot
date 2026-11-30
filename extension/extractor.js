@@ -113,6 +113,47 @@
     }
     return found.size === 1 ? [...found][0] : null;
   }
+  const partnerLabel = /(?:^|[\s₽])с\s+банками(?=$|\s)/iu;
+  const otherOffer = /другими\s+банками|без\s+(?:карты|скидки)|не\s+с\s+банками|(?:за\s*(?:1\s*)?|\/\s*)(?:л|кг|шт|мл|г)(?=с\s+банками|[^\p{L}]|$)|рассрочк|в\s+месяц/iu;
+  const bankName = /(?:^|[^\p{L}\d])(?:ozon|озон)[\s_.-]*(?:банк|bank)(?!\p{L})/iu;
+  function showsOzonBank(row) {
+    if (bankName.test(row.innerText || '')) return true;
+    return [row, ...row.querySelectorAll('[aria-label],[title],img,svg,use')].some(node => {
+      if (!rendered(node)) return false;
+      const labels = ['aria-label', 'title', 'alt'].map(attr => node.getAttribute(attr) || '');
+      if (node.localName === 'svg') labels.push(node.querySelector('title')?.textContent || '');
+      // Only the icon file name or sprite symbol can identify the bank. The CDN host cannot.
+      if (node.localName === 'img' || node.localName === 'use') {
+        const resource = node.getAttribute('src') || node.getAttribute('href') || node.getAttribute('xlink:href') || '';
+        if (resource && !resource.startsWith('data:')) labels.push(resource.split('?')[0].split(/[/#]/).pop());
+      }
+      return labels.some(label => bankName.test(label));
+    });
+  }
+  function ozonPartnerOffers(root) {
+    const offers = [];
+    // Start at the smallest visible label and stop before another price or payment option.
+    const labels = [root, ...root.querySelectorAll('*')].filter(node =>
+      partnerLabel.test(node.innerText || '') && rendered(node));
+    const ancestors = new Set(labels.map(node => node.parentElement));
+    for (const label of labels.filter(node => !ancestors.has(node))) {
+      if (otherOffer.test(label.innerText)) continue;
+      let candidate = null;
+      for (let row = label; row && root.contains(row); row = row.parentElement) {
+        const text = row.innerText || '';
+        if (otherOffer.test(text) || struck(row, root)) break;
+        const prices = [...new Set(amounts(text))];
+        if (prices.length > 1) break;
+        if (!prices.length) continue;
+        if ([...row.querySelectorAll('*')].some(node =>
+          rendered(node) && amounts(node.innerText || '').length && struck(node, root))) break;
+        candidate = {price: prices[0], ozonBank: showsOzonBank(row)};
+        if (candidate.ozonBank) break;
+      }
+      if (candidate) offers.push(candidate);
+    }
+    return offers;
+  }
   function wbName(doc, current) {
     const clean = value => {
       const text = String(value || '').replace(/\s+/gu, ' ').trim();
@@ -234,7 +275,14 @@
       if (!title) return null;
       const roots = doc.querySelectorAll('[data-widget="webPrice"]');
       if (roots.length !== 1) return null;
-      const price = labelledPrice(roots[0], /(?:с\s*)?ozon\s*карт(?:ой|а|е)/iu);
+      const root = roots[0];
+      let price;
+      if (/с\s+банками/iu.test(root.innerText || '')) {
+        const confirmed = new Set(ozonPartnerOffers(root).filter(offer => offer.ozonBank).map(offer => offer.price));
+        price = confirmed.size === 1 ? [...confirmed][0] : null;
+      } else {
+        price = labelledPrice(root, /(?:с\s*)?ozon\s*карт(?:ой|а|е)/iu);
+      }
       if (price !== null) {
         const sellerLink = doc.querySelector('[data-widget="webCurrentSeller"] a[href*="/seller/"]')?.href || '';
         const seller = sellerLink.match(/\/seller\/(?:[^/]*-)?(\d+)\/?/)?.[1] || '';
@@ -253,7 +301,8 @@
     const wbSource = matched?.name_source || (current.market === 'wb' && wbName(doc, current)?.name_source);
     const titleSource = current.market === 'wb' ? (wbSource === 'article' ? null : wbSource) : (doc.querySelector('h1')?.innerText?.trim() ? 'heading' : null);
     const titleFound = Boolean(titleSource);
-    const cardPrices = current.market === 'wb' ? [...wbPriceValues(doc)] : [];
+    const cardPrices = current.market === 'wb' ? [...wbPriceValues(doc)]
+      : matched?.price_kind === 'ozon_card' ? [matched.price] : [];
     const reason = matched ? null : current.market === 'wb'
       ? cardPrices.length > 1 ? 'На странице разные подтверждённые цены по WB Карте' : 'Цена по WB Карте не подтверждена'
       : !titleFound ? 'Не найден заголовок карточки Ozon' : 'Цена по Ozon Карте не подтверждена';
@@ -271,6 +320,7 @@
       // No HTML, links, cookies, customer names or delivery addresses leave the page.
       roots: [...doc.querySelectorAll(selector)].slice(0, 5).map(root => ({
         className: String(root.className).slice(0, 200),
+        ...(current.market === 'ozon' && /с\s+банками/iu.test(root.innerText || '') ? {partnerOffers: ozonPartnerOffers(root)} : {}),
         prices: amounts(root.innerText || '').slice(0, 20),
         hasNonWalletLabel: /без\s*(?:(?:wb|вб)\s*)?кошелька/iu.test(root.innerText || ''),
         nodes: [...root.querySelectorAll('*')].filter(node => amounts(node.innerText || '').length === 1).slice(0, 40).map(node => ({

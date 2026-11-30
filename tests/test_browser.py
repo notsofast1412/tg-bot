@@ -79,6 +79,89 @@ class BrowserSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["price"], 35000)
         self.assertEqual(result["price_kind"], "wb_wallet")
 
+    async def test_ozon_partner_banks_offer_requires_ozon_bank_in_the_price_row(self):
+        folder = Path(__file__).resolve().parent.parent / "extension"
+        await self.page.add_script_tag(path=str(folder / "extractor.js"))
+        for label, icon, amount, extra, expected in (
+            (
+                "С банками",
+                '<svg width="20" height="20"><title>Ozon Банк</title></svg>',
+                "2 683 ₽",
+                "",
+                268300,
+            ),
+            (
+                "С банками",
+                '<img width="20" height="20" alt="Озон Банк">',
+                "2 683 ₽",
+                "",
+                268300,
+            ),
+            (
+                "С банками",
+                '<img width="20" height="20" src="/icons/logo-ozon-bank.svg">',
+                "2 683 ₽",
+                "",
+                268300,
+            ),
+            (
+                "С банками",
+                '<img width="20" height="20" alt="Другой банк">',
+                "2 683 ₽",
+                "",
+                None,
+            ),
+            (
+                "С банками",
+                '<span hidden title="Ozon Банк"></span>',
+                "2 683 ₽",
+                "",
+                None,
+            ),
+            (
+                "С банками",
+                "",
+                "2 683 ₽",
+                "<div><small>С другими банками</small><b>Ozon Банк</b></div>",
+                None,
+            ),
+            (
+                "С банками",
+                '<span title="Ozon Банк">◉</span>',
+                "<s>2 683 ₽</s>",
+                "",
+                None,
+            ),
+            ("С банками", '<span title="Ozon Банк">◉</span>', "860 ₽ за 1 л", "", None),
+            (
+                "С банками",
+                '<span title="Ozon Банк">◉</span>',
+                "2 683 ₽",
+                "<button>2 900 ₽ С банками <b>Ozon Банк</b></button>",
+                None,
+            ),
+        ):
+            with self.subTest(label=label, icon=icon, amount=amount, extra=extra):
+                markup = (
+                    f'<h1>Краска JIGGLE</h1><div data-widget="webPrice"><div><button>'
+                    f'<span class="tsHeadline600Large">{amount}</span><span>{label}</span>'
+                    f"{icon}</button></div><div>2 981 ₽ <span>С другими банками</span></div>"
+                    f"<div>860 ₽ за 1 л</div>{extra}</div><aside>Есть быстрее от 2 766 ₽</aside>"
+                )
+                report = await self.page.evaluate(
+                    """markup => {
+                        document.body.innerHTML = markup;
+                        return PaintWatchExtract.diagnose(document, {market:'ozon', article:'2677299207', variant:''});
+                    }""",
+                    markup,
+                )
+                if expected is None:
+                    self.assertIsNone(report["matched"])
+                else:
+                    self.assertEqual(report["matched"]["price"], expected)
+                    self.assertEqual(report["matched"]["price_kind"], "ozon_card")
+                self.assertIn("partnerOffers", report["roots"][0])
+
     async def test_content_observer_reads_dynamic_price_before_page_finishes(self):
         requests = []
 
