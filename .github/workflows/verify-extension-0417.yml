@@ -1,0 +1,20 @@
+name: Verify packaged extension on two browser fixtures
+on:
+  push:
+    branches: [qa/paintwatch-0417-tabs]
+permissions:
+  contents: read
+jobs:
+  fixtures:
+    runs-on: windows-2022
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --require-hashes -r requirements.lock
+      - run: python -m playwright install chromium
+      - run: python tools/build_extensions.py --app-dir test-package
+      - name: Check WB and Ozon with the packaged extension and a temporary PaintWatch database
+        run: python verify_bridge_fixtures.py
