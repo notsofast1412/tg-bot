@@ -58,6 +58,7 @@ def click_named(terms,secs=7,optional=False):
   els=elements()
   for name in terms:
    for el in els:
+    if el.element_info.control_type not in ("Button","SplitButton","MenuItem","ListItem","Hyperlink"): continue
     if el.window_text().strip().lower().rstrip(' ↵')==name.lower().rstrip(' ↵') or (name=='Site information' and el.window_text().startswith('Site information,')):
      try:
       el.iface_invoke.Invoke()
@@ -101,8 +102,11 @@ if not click_named(['Manage extensions','Extensions…'],2,True):
 click_named(['Install from file'])
 click_named(['Unpacked folder…','Unpacked folder...'])
 time.sleep(1.5)
-send_keys('%n');send_keys(str(folder),with_spaces=True);send_keys('{ENTER}');time.sleep(.6)
-click_named(['Select Folder','Select folder'],2,True)
+dialog=next(w for w in desktop.windows() if w.window_text()=='Select Folder')
+field=next(x for x in dialog.descendants(control_type='Edit') if 'Folder' in x.window_text())
+field.iface_value.SetValue(str(folder))
+click_named(['Select Folder'])
+if any(w.window_text()=='Select Folder' for w in desktop.windows()):click_named(['Select Folder'])
 click_named(['Add'])
 assert events.get(timeout=30)=='installed'
 for i in range(3):
