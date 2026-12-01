@@ -58,7 +58,7 @@ def click_named(terms,secs=7,optional=False):
   els=elements()
   for name in terms:
    for el in els:
-    if el.window_text().strip().lower().rstrip(' ↵')==name.lower().rstrip(' ↵'):
+    if el.window_text().strip().lower().rstrip(' ↵')==name.lower().rstrip(' ↵') or (name=='Site information' and el.window_text().startswith('Site information,')):
      try:
       el.iface_invoke.Invoke()
      except Exception:
@@ -90,6 +90,7 @@ if not click_named(['Skip setup'],3,True):
    send_keys('{ENTER}');time.sleep(.5)
 open_normal_browser('http://127.0.0.1:18765/qa-home','zephium')
 time.sleep(2)
+click_named(['Dismiss'],1,True)
 if not click_named(['Manage extensions','Extensions…'],2,True):
  if click_named(['Site information','Site info','Utilities'],2,True):
   click_named(['Manage extensions','Extensions…'])
