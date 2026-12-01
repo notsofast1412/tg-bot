@@ -49,24 +49,35 @@ def click_named(terms,secs=7,optional=False):
   els=elements()
   for name in terms:
    for el in els:
-    if el.window_text().strip().lower()==name.lower() and el.is_visible():
+    if el.window_text().strip().lower().rstrip(' ↵')==name.lower().rstrip(' ↵'):
      try:
-      if el.element_info.control_type in ('Button','MenuItem','SplitButton'):el.invoke()
-      else:el.click_input()
-      print('Clicked',name,flush=True);time.sleep(.45);return True
-     except Exception:pass
+      el.iface_invoke.Invoke()
+     except Exception:
+      try:el.click_input()
+      except Exception:
+       try:el.set_focus();send_keys('{ENTER}')
+       except Exception:continue
+     print('Clicked',name,flush=True);time.sleep(.7);return True
   time.sleep(.3)
  if optional:return False
  raise RuntimeError('Missing '+str(terms)+' visible: '+str([(x.element_info.control_type,x.window_text()[:65]) for x in elements() if x.window_text()][:170]))
 open_normal_browser('http://127.0.0.1:18765/qa-home','zephium')
 time.sleep(6)
-if click_named(['Get started ↵','Get started'],6,True):
- click_named(['Skip setup'],5,True)
- time.sleep(1)
+for dialog in desktop.windows():
+ if dialog.window_text()=='System Properties':
+  dialog.type_keys('{ENTER}')
+top=next(w for w in desktop.windows() if w.window_text()=='Zephium')
+top.set_focus()
+send_keys('{ENTER}');time.sleep(1)
+if not click_named(['Skip setup'],3,True):
+ click_named(['Get started'],3,True)
+ if not click_named(['Skip setup'],2,True):
+  for _ in range(7):
+   send_keys('{ENTER}');time.sleep(.5)
 open_normal_browser('http://127.0.0.1:18765/qa-home','zephium')
 time.sleep(2)
 if not click_named(['Manage extensions','Extensions…'],2,True):
- if click_named(['Utilities'],2,True):
+ if click_named(['Site information','Site info','Utilities'],2,True):
   click_named(['Manage extensions','Extensions…'])
  else:
   top=next(w for w in desktop.windows() if 'Zephium' in w.window_text())
