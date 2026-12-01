@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 
 from .domain import PriceError, Snapshot, parse_ref
 from .parsers import parse_ozon
-from .platform import close_zephium_siblings, open_normal_browser
+from .platform import ZephiumFinishedTabs, close_zephium_siblings, open_normal_browser
 
 
 MONITOR_BROWSERS = {
@@ -33,6 +33,7 @@ class BrowserBridge:
         self.last_seen = {}
         self.started = time.time()
         self.sweep = None
+        self.finished_tabs = ZephiumFinishedTabs()
         self.recent = deque(maxlen=4096)
 
     def touch(self, browser="legacy"):
@@ -124,7 +125,7 @@ class BrowserBridge:
             "selected_browser": selected,
             "browser_selected": True,
             "zephium_desktop_tabs": True,
-            "zephium_reuse_stage": True,
+            "zephium_native_finish": True,
             "zephium_tab_limit": True,
             "zephium_outstanding": outstanding,
             **({"zephium_markers": retained} if retained is not None else {}),
@@ -546,11 +547,17 @@ class BrowserBridge:
             def do_GET(self):
                 if (
                     self.path == "/zephium-tab"
+                    or re.fullmatch(
+                        r"/zephium-finish/[0-9]{10}-[0-9a-f]{32}", self.path
+                    )
                     or re.fullmatch(r"/zephium-keeper/[0-9a-f]{32}", self.path)
                 ) and self.headers.get("Host") == f"127.0.0.1:{bridge.port}":
                     body = b"<!doctype html><meta charset=utf-8><title>PaintWatch</title>PaintWatch"
                     if self.path.startswith("/zephium-keeper/"):
                         title = "PaintWatch " + self.path.rsplit("/", 1)[1]
+                        body = f"<!doctype html><meta charset=utf-8><title>{title}</title>PaintWatch".encode()
+                    if self.path.startswith("/zephium-finish/"):
+                        title = "PaintWatch done " + self.path.rsplit("/", 1)[1]
                         body = f"<!doctype html><meta charset=utf-8><title>{title}</title>PaintWatch".encode()
                     self.send_response(200)
                     self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -595,12 +602,12 @@ class BrowserBridge:
                             return
                         if self.browser() == "zephium" and (
                             payload.get("desktop_tab") is not True
-                            or payload.get("tab_limit") is not True
+                            or payload.get("native_finish") is not True
                         ):
                             self.reply(
                                 409,
                                 {
-                                    "error": "Обновите extension-Zephium до версии 0.4.18"
+                                    "error": "Обновите extension-Zephium до версии 0.4.19"
                                 },
                             )
                             return
@@ -616,13 +623,25 @@ class BrowserBridge:
                                 )
                             },
                         )
-                    elif self.path == "/v1/tab-closed" and self.browser() == "zephium":
-                        with bridge.store.db() as db:
-                            db.execute(
-                                "DELETE FROM zephium_tabs WHERE marker=? AND client=?",
-                                (payload["marker"], payload["client"]),
+                    elif self.path == "/v1/close-tabs" and self.browser() == "zephium":
+                        markers = payload.get("markers")
+                        if (
+                            not isinstance(markers, list)
+                            or not 1 <= len(markers) <= 128
+                            or any(
+                                not isinstance(m, str)
+                                or not re.fullmatch(r"[0-9]{10}-[0-9a-f]{32}", m)
+                                for m in markers
                             )
-                        self.reply(200, {"ok": True})
+                        ):
+                            raise ValueError("Неверная метка вкладки")
+                        closed = bridge.finished_tabs.close_rows(markers)
+                        with bridge.store.db() as db:
+                            db.executemany(
+                                "DELETE FROM zephium_tabs WHERE marker=?",
+                                [(m,) for m in closed],
+                            )
+                        self.reply(200, {"closed": closed})
                     elif self.path == "/v1/sweep" and self.browser() == "zephium":
                         self.reply(
                             200,
@@ -658,3 +677,4 @@ class BrowserBridge:
             self.server.shutdown()
             self.server.server_close()
             self.thread.join(timeout=5)
+        self.finished_tabs.stop()
