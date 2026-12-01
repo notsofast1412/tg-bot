@@ -89,19 +89,8 @@ time.sleep(6)
 for dialog in desktop.windows():
  if dialog.window_text()=='System Properties':
   dialog.type_keys('{ENTER}')
-for attempt in range(30):
- windows=[w for w in desktop.windows() if is_zeph(w)]
- if windows:break
- time.sleep(1)
-print('Top windows:',[(w.window_text(),w.class_name()) for w in desktop.windows()],flush=True)
-top=windows[0]
-top.set_focus()
-send_keys('{ENTER}');time.sleep(1)
-if not click_named(['Skip setup'],3,True):
- click_named(['Get started'],3,True)
- if not click_named(['Skip setup'],2,True):
-  for _ in range(7):
-   send_keys('{ENTER}');time.sleep(.5)
+click_named(['Get started'],45)
+click_named(['Skip setup'],12)
 open_normal_browser('http://127.0.0.1:18766/qa-home','zephium')
 time.sleep(2)
 click_named(['Dismiss'],1,True)
