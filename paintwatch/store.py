@@ -78,6 +78,9 @@ class Store:
                     client TEXT NOT NULL,slot INTEGER NOT NULL,payload TEXT NOT NULL,
                     UNIQUE(client,slot)
                 );
+                CREATE TABLE IF NOT EXISTS zephium_tabs(
+                    marker TEXT PRIMARY KEY, client TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS manual_checks(
                     product_id INTEGER PRIMARY KEY REFERENCES products(id) ON DELETE CASCADE,
                     request TEXT NOT NULL

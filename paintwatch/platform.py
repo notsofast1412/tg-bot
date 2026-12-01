@@ -192,3 +192,26 @@ def extension_directory():
         else Path(__file__).resolve().parent.parent
     )
     return base / "extension"
+
+
+def close_zephium_siblings(token):
+    """Close the visible tab rows in the Zephium sidebar containing the keeper."""
+    import re
+    import subprocess
+
+    if sys.platform != "win32" or not re.fullmatch("[0-9a-f]{32}", token):
+        raise RuntimeError("Для очистки нужен Zephium в Windows")
+    executable = zephium_executable()
+    shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    script = Path(__file__).with_name("zephium_cleanup.ps1").read_text(encoding="utf-8")
+    try:
+        completed = subprocess.run(
+            [str(shell), "-NoProfile", "-NonInteractive", "-STA", "-Command", script],
+            env={**os.environ, "PAINTWATCH_KEEPER": token, "PAINTWATCH_ZEPHIUM_EXE": str(executable)},
+            capture_output=True, timeout=109, creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        if completed.returncode == 0 and completed.stdout.strip().isdigit():
+            return int(completed.stdout.strip())
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+    raise RuntimeError("Не удалось подтвердить очистку. Откройте боковую панель Zephium в проверочном окне и повторите")

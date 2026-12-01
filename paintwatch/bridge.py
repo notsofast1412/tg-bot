@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 
 from .domain import PriceError, Snapshot, parse_ref
 from .parsers import parse_ozon
-from .platform import open_normal_browser
+from .platform import close_zephium_siblings, open_normal_browser
 
 
 MONITOR_BROWSERS = {
@@ -32,6 +32,7 @@ class BrowserBridge:
         self.seen_lock = threading.Lock()
         self.last_seen = {}
         self.started = time.time()
+        self.sweep = None
         self.recent = deque(maxlen=4096)
 
     def touch(self, browser="legacy"):
@@ -100,6 +101,7 @@ class BrowserBridge:
                     now,
                 ),
             ).fetchone()[0]
+            outstanding = db.execute("SELECT COUNT(*) FROM zephium_tabs").fetchone()[0]
             coverage = db.execute(
                 "SELECT COUNT(*) enabled,COALESCE(SUM(last_success IS NULL),0) unchecked,MIN(last_success) oldest FROM products WHERE enabled=1"
             ).fetchone()
@@ -118,6 +120,8 @@ class BrowserBridge:
             "browser_selected": True,
             "zephium_desktop_tabs": True,
             "zephium_reuse_stage": True,
+            "zephium_tab_limit": True,
+            "zephium_outstanding": outstanding,
             "monitoring": monitoring or manual > 0,
             "manual": manual,
             "parallelism": capacity,
@@ -201,6 +205,16 @@ class BrowserBridge:
                 ).fetchone()
             ):
                 return None
+            if browser == "zephium" and desktop_tab:
+                if self.sweep and (self.sweep["running"] or self.sweep["until"] > time.monotonic()):
+                    return None
+                if reuse_marker is None:
+                    if db.execute("SELECT COUNT(*) FROM zephium_tabs").fetchone()[0] >= capacity:
+                        return None
+                elif not isinstance(reuse_marker, str) or not db.execute(
+                    "SELECT 1 FROM zephium_tabs WHERE marker=? AND client=?", (reuse_marker, client)
+                ).fetchone():
+                    raise ValueError("Неизвестная проверочная вкладка")
             p = db.execute(
                 "SELECT * FROM products WHERE enabled=1 AND ((? AND next_check<=?) OR id IN (SELECT product_id FROM manual_checks)) "
                 "AND id NOT IN (SELECT product_id FROM check_jobs) "
@@ -231,13 +245,9 @@ class BrowserBridge:
             if browser == "zephium" and desktop_tab:
                 marker = f"{job['expires']}-{secrets.token_hex(16)}"
                 if reuse_marker is not None:
-                    if not isinstance(reuse_marker, str) or not re.fullmatch(
-                        r"[0-9]{10}-[0-9a-f]{32}", reuse_marker
-                    ):
-                        raise ValueError("Неверная метка вкладки")
-                    if not now < int(reuse_marker[:10]) <= now + 300:
-                        raise ValueError("Метка вкладки устарела")
                     marker = reuse_marker
+                else:
+                    db.execute("INSERT INTO zephium_tabs VALUES(?,?)", (marker, client))
                 job["staging_url"] = (
                     f"http://127.0.0.1:{self.port}/zephium-tab#{marker}"
                 )
@@ -263,6 +273,41 @@ class BrowserBridge:
             if "staging_url" in job and reuse_marker is None:
                 open_normal_browser(job["staging_url"], "zephium")
             return job
+
+    def zephium_cleanup(self, client, token=None):
+        if not isinstance(client, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", client):
+            raise ValueError("Неверный клиент")
+        with self.lock, self.store.db() as db:
+            now = time.monotonic()
+            if self.store.setting("monitor_browser", "auto") not in ("auto", "zephium"):
+                raise ValueError("Для мониторинга выбран другой браузер")
+            if db.execute("SELECT 1 FROM check_jobs WHERE expires>?", (int(time.time()),)).fetchone():
+                raise ValueError("Дождитесь завершения проверок")
+            if token is None:
+                if self.sweep and (self.sweep["running"] or self.sweep["until"] > now):
+                    if self.sweep["client"] != client or self.sweep["running"]:
+                        raise RuntimeError("Очистка уже выполняется")
+                else:
+                    marker = secrets.token_hex(16)
+                    url = f"http://127.0.0.1:{self.port}/zephium-keeper/{marker}"
+                    open_normal_browser(url, "zephium")
+                    self.sweep = {"token": marker, "client": client, "url": url, "until": now+45, "running": False}
+                return {"url": self.sweep["url"], "token": self.sweep["token"]}
+            state = self.sweep
+            if not state or state["until"] <= now or state["running"] or state["token"] != token or state["client"] != client:
+                raise ValueError("Запрос очистки устарел")
+            state.update(running=True, until=now+130)
+        try:
+            return {"closed": close_zephium_siblings(token)}
+        finally:
+            with self.lock:
+                self.sweep = None
+
+    def confirm_closed_zephium_tabs(self):
+        with self.lock, self.store.session(immediate=True) as db:
+            if self.store.setting("monitoring","0")=="1" or db.execute("SELECT 1 FROM manual_checks").fetchone() or db.execute("SELECT 1 FROM check_jobs WHERE expires>?",(int(time.time()),)).fetchone():
+                raise ValueError("Остановите мониторинг и дождитесь завершения проверок")
+            db.execute("DELETE FROM zephium_tabs")
 
     def result(self, payload):
         with self.lock, self.store.session(immediate=True) as db:
@@ -461,10 +506,13 @@ class BrowserBridge:
 
             def do_GET(self):
                 if (
-                    self.path == "/zephium-tab"
+                    (self.path == "/zephium-tab" or re.fullmatch(r"/zephium-keeper/[0-9a-f]{32}", self.path))
                     and self.headers.get("Host") == f"127.0.0.1:{bridge.port}"
                 ):
                     body = b"<!doctype html><meta charset=utf-8><title>PaintWatch</title>PaintWatch"
+                    if self.path.startswith("/zephium-keeper/"):
+                        title = "PaintWatch " + self.path.rsplit("/", 1)[1]
+                        body = f"<!doctype html><meta charset=utf-8><title>{title}</title>PaintWatch".encode()
                     self.send_response(200)
                     self.send_header("Content-Type", "text/html; charset=utf-8")
                     self.send_header("Cache-Control", "no-store")
@@ -508,12 +556,12 @@ class BrowserBridge:
                             return
                         if (
                             self.browser() == "zephium"
-                            and payload.get("desktop_tab") is not True
+                            and (payload.get("desktop_tab") is not True or payload.get("tab_limit") is not True)
                         ):
                             self.reply(
                                 409,
                                 {
-                                    "error": "Обновите extension-Zephium до версии 0.4.16"
+                                    "error": "Обновите extension-Zephium до версии 0.4.18"
                                 },
                             )
                             return
@@ -529,6 +577,12 @@ class BrowserBridge:
                                 )
                             },
                         )
+                    elif self.path == "/v1/tab-closed" and self.browser() == "zephium":
+                        with bridge.store.db() as db:
+                            db.execute("DELETE FROM zephium_tabs WHERE marker=? AND client=?", (payload["marker"], payload["client"]))
+                        self.reply(200, {"ok": True})
+                    elif self.path == "/v1/sweep" and self.browser() == "zephium":
+                        self.reply(200, bridge.zephium_cleanup(payload.get("client"), payload.get("token")))
                     elif self.path == "/v1/result":
                         bridge.result(payload)
                         self.reply(200, {"ok": True})
