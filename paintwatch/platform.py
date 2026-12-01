@@ -194,6 +194,15 @@ def extension_directory():
     return base / "extension"
 
 
+def zephium_automation_command():
+    shell = (
+        Path(os.environ["SystemRoot"])
+        / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    )
+    script = Path(__file__).with_name("zephium_cleanup.ps1").read_text(encoding="utf-8")
+    return [str(shell), "-NoProfile", "-NonInteractive", "-STA", "-Command", script]
+
+
 def close_zephium_siblings(token):
     """Close the visible tab rows in the Zephium sidebar containing the keeper."""
     import re
@@ -201,28 +210,92 @@ def close_zephium_siblings(token):
 
     if sys.platform != "win32" or not re.fullmatch("[0-9a-f]{32}", token):
         raise RuntimeError("Для очистки нужен Zephium в Windows")
-    executable = zephium_executable()
-    shell = (
-        Path(os.environ["SystemRoot"])
-        / "System32/WindowsPowerShell/v1.0/powershell.exe"
-    )
-    script = Path(__file__).with_name("zephium_cleanup.ps1").read_text(encoding="utf-8")
     try:
         completed = subprocess.run(
-            [str(shell), "-NoProfile", "-NonInteractive", "-STA", "-Command", script],
+            zephium_automation_command(),
             env={
                 **os.environ,
                 "PAINTWATCH_KEEPER": token,
-                "PAINTWATCH_ZEPHIUM_EXE": str(executable),
+                "PAINTWATCH_CLOSE_MODE": "sweep",
+                "PAINTWATCH_ZEPHIUM_EXE": str(zephium_executable()),
             },
             capture_output=True,
             timeout=109,
             creationflags=subprocess.CREATE_NO_WINDOW,
         )
-        if completed.returncode == 0 and completed.stdout.strip().isdigit():
-            return int(completed.stdout.strip())
+        parts = completed.stdout.split()
+        if completed.returncode == 0 and parts and parts[0].isdigit():
+            return int(parts[0]), [
+                p.decode("ascii")
+                for p in parts[1:]
+                if re.fullmatch(rb"[0-9]{10}-[0-9a-f]{32}", p)
+            ]
     except (subprocess.TimeoutExpired, OSError):
         pass
     raise RuntimeError(
         "Не удалось подтвердить очистку. Откройте боковую панель Zephium в проверочном окне и повторите"
     )
+
+
+class ZephiumFinishedTabs:
+    """Share one UI Automation process across batches while PaintWatch is running."""
+
+    def __init__(self):
+        import threading
+
+        self.lock = threading.Lock()
+        self.process = None
+
+    def close_rows(self, markers):
+        import subprocess
+        import threading
+
+        if sys.platform != "win32":
+            raise RuntimeError(
+                "Для закрытия проверочных вкладок нужен Zephium в Windows"
+            )
+        with self.lock:
+            if self.process is None or self.process.poll() is not None:
+                self._stop()
+                self.process = subprocess.Popen(
+                    zephium_automation_command(),
+                    env={
+                        **os.environ,
+                        "PAINTWATCH_CLOSE_MODE": "finished",
+                        "PAINTWATCH_ZEPHIUM_EXE": str(zephium_executable()),
+                    },
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    encoding="ascii",
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+            process = self.process
+            timeout = threading.Timer(12, process.kill)
+            timeout.start()
+            try:
+                process.stdin.write(" ".join(markers) + "\n")
+                process.stdin.flush()
+                answer = process.stdout.readline()
+                if not answer:
+                    raise OSError("Worker stopped")
+                return sorted(set(answer.split()).intersection(markers))
+            except OSError as error:
+                self._stop()
+                raise RuntimeError("Zephium не подтвердил закрытие вкладок") from error
+            finally:
+                timeout.cancel()
+                timeout.join()
+
+    def _stop(self):
+        if self.process is not None:
+            self.process.kill()
+            self.process.wait()
+            self.process.stdin.close()
+            self.process.stdout.close()
+            self.process = None
+
+    def stop(self):
+        with self.lock:
+            self._stop()

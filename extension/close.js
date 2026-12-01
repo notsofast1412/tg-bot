@@ -1,7 +1,5 @@
-// Zephium accepts window.close() from a committed page of the installed extension.
-window.addEventListener('load', async () => {
-  try {
-    const confirmed = await chrome.runtime.sendMessage({type: 'paintwatch.closeReady'});
-    if (confirmed?.ok) window.close();
-  } catch { /* The worker verifies closure and retries if this page remains. */ }
-});
+// Migrate a completion page restored from an earlier PaintWatch installation.
+const marker = location.hash.slice(1);
+if (/^\d{10}-[0-9a-f]{32}$/.test(marker)) {
+  location.replace('http://127.0.0.1:18765/zephium-finish/' + marker);
+}

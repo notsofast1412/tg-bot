@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 
 from .domain import PriceError, Snapshot, parse_ref
 from .parsers import parse_ozon
-from .platform import close_zephium_siblings, open_normal_browser
+from .platform import ZephiumFinishedTabs, close_zephium_siblings, open_normal_browser
 
 
 MONITOR_BROWSERS = {
@@ -33,6 +33,7 @@ class BrowserBridge:
         self.last_seen = {}
         self.started = time.time()
         self.sweep = None
+        self.finished_tabs = ZephiumFinishedTabs()
         self.recent = deque(maxlen=4096)
 
     def touch(self, browser="legacy"):
@@ -124,7 +125,7 @@ class BrowserBridge:
             "selected_browser": selected,
             "browser_selected": True,
             "zephium_desktop_tabs": True,
-            "zephium_reuse_stage": True,
+            "zephium_native_finish": True,
             "zephium_tab_limit": True,
             "zephium_outstanding": outstanding,
             **({"zephium_markers": retained} if retained is not None else {}),
@@ -158,7 +159,6 @@ class BrowserBridge:
         slot=0,
         browser="legacy",
         desktop_tab=False,
-        reuse_marker=None,
     ):
         if not isinstance(client, str) or not re.fullmatch(
             r"[a-zA-Z0-9_-]{1,80}", client
@@ -216,20 +216,11 @@ class BrowserBridge:
                     self.sweep["running"] or self.sweep["until"] > time.monotonic()
                 ):
                     return None
-                if reuse_marker is None:
-                    if (
-                        db.execute("SELECT COUNT(*) FROM zephium_tabs").fetchone()[0]
-                        >= capacity
-                    ):
-                        return None
-                elif (
-                    not isinstance(reuse_marker, str)
-                    or not db.execute(
-                        "SELECT 1 FROM zephium_tabs WHERE marker=? AND client=?",
-                        (reuse_marker, client),
-                    ).fetchone()
+                if (
+                    db.execute("SELECT COUNT(*) FROM zephium_tabs").fetchone()[0]
+                    >= capacity
                 ):
-                    raise ValueError("Неизвестная проверочная вкладка")
+                    return None
             p = db.execute(
                 "SELECT * FROM products WHERE enabled=1 AND ((? AND next_check<=?) OR id IN (SELECT product_id FROM manual_checks)) "
                 "AND id NOT IN (SELECT product_id FROM check_jobs) "
@@ -259,10 +250,7 @@ class BrowserBridge:
             )
             if browser == "zephium" and desktop_tab:
                 marker = f"{job['expires']}-{secrets.token_hex(16)}"
-                if reuse_marker is not None:
-                    marker = reuse_marker
-                else:
-                    db.execute("INSERT INTO zephium_tabs VALUES(?,?)", (marker, client))
+                db.execute("INSERT INTO zephium_tabs VALUES(?,?)", (marker, client))
                 job["staging_url"] = (
                     f"http://127.0.0.1:{self.port}/zephium-tab#{marker}"
                 )
@@ -285,7 +273,7 @@ class BrowserBridge:
                     p["id"],
                 ),
             )
-            if "staging_url" in job and reuse_marker is None:
+            if "staging_url" in job:
                 open_normal_browser(job["staging_url"], "zephium")
             return job
 
@@ -329,10 +317,19 @@ class BrowserBridge:
                 raise RuntimeError("Запрос очистки устарел. Повторите очистку")
             state.update(running=True, until=now + 130)
         try:
-            return {"closed": close_zephium_siblings(token)}
+            count, markers = close_zephium_siblings(token)
+            self.release_closed_tabs(markers)
+            return {"closed": count}
         finally:
             with self.lock:
                 self.sweep = None
+
+    def release_closed_tabs(self, markers):
+        if markers:
+            with self.store.db() as db:
+                db.executemany(
+                    "DELETE FROM zephium_tabs WHERE marker=?", [(m,) for m in markers]
+                )
 
     def confirm_closed_zephium_tabs(self):
         with self.lock, self.store.session(immediate=True) as db:
@@ -546,11 +543,17 @@ class BrowserBridge:
             def do_GET(self):
                 if (
                     self.path == "/zephium-tab"
+                    or re.fullmatch(
+                        r"/zephium-finish/[0-9]{10}-[0-9a-f]{32}", self.path
+                    )
                     or re.fullmatch(r"/zephium-keeper/[0-9a-f]{32}", self.path)
                 ) and self.headers.get("Host") == f"127.0.0.1:{bridge.port}":
                     body = b"<!doctype html><meta charset=utf-8><title>PaintWatch</title>PaintWatch"
                     if self.path.startswith("/zephium-keeper/"):
                         title = "PaintWatch " + self.path.rsplit("/", 1)[1]
+                        body = f"<!doctype html><meta charset=utf-8><title>{title}</title>PaintWatch".encode()
+                    if self.path.startswith("/zephium-finish/"):
+                        title = "PaintWatch done " + self.path.rsplit("/", 1)[1]
                         body = f"<!doctype html><meta charset=utf-8><title>{title}</title>PaintWatch".encode()
                     self.send_response(200)
                     self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -595,12 +598,12 @@ class BrowserBridge:
                             return
                         if self.browser() == "zephium" and (
                             payload.get("desktop_tab") is not True
-                            or payload.get("tab_limit") is not True
+                            or payload.get("native_finish") is not True
                         ):
                             self.reply(
                                 409,
                                 {
-                                    "error": "Обновите extension-Zephium до версии 0.4.18"
+                                    "error": "Обновите extension-Zephium до версии 0.4.19"
                                 },
                             )
                             return
@@ -612,17 +615,24 @@ class BrowserBridge:
                                     payload.get("slot"),
                                     self.browser(),
                                     desktop_tab=payload.get("desktop_tab") is True,
-                                    reuse_marker=payload.get("reuse_marker"),
                                 )
                             },
                         )
-                    elif self.path == "/v1/tab-closed" and self.browser() == "zephium":
-                        with bridge.store.db() as db:
-                            db.execute(
-                                "DELETE FROM zephium_tabs WHERE marker=? AND client=?",
-                                (payload["marker"], payload["client"]),
+                    elif self.path == "/v1/close-tabs" and self.browser() == "zephium":
+                        markers = payload.get("markers")
+                        if (
+                            not isinstance(markers, list)
+                            or not 1 <= len(markers) <= 128
+                            or any(
+                                not isinstance(m, str)
+                                or not re.fullmatch(r"[0-9]{10}-[0-9a-f]{32}", m)
+                                for m in markers
                             )
-                        self.reply(200, {"ok": True})
+                        ):
+                            raise ValueError("Неверная метка вкладки")
+                        closed = bridge.finished_tabs.close_rows(markers)
+                        bridge.release_closed_tabs(closed)
+                        self.reply(200, {"closed": closed})
                     elif self.path == "/v1/sweep" and self.browser() == "zephium":
                         self.reply(
                             200,
@@ -658,3 +668,4 @@ class BrowserBridge:
             self.server.shutdown()
             self.server.server_close()
             self.thread.join(timeout=5)
+        self.finished_tabs.stop()

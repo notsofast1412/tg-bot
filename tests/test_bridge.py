@@ -90,7 +90,7 @@ class BridgeTests(unittest.TestCase):
             "client": "fixture",
             "slot": 0,
             "desktop_tab": True,
-            "tab_limit": True,
+            "native_finish": True,
         }
         self.assertFalse(
             self.call("/v1/status", browser="zephium")[1]["browser_selected"]
@@ -132,24 +132,17 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(self.store.product(first["id"])["price"], 268300)
         self.assertEqual(Store(self.temp.name).setting("monitor_browser"), "zephium")
 
-    def test_verified_reuse_stage_claims_one_card_without_launching_another_tab(self):
+    def test_finished_result_cannot_release_slot_without_native_confirmation(self):
         self.store.configure({"monitor_browser": "zephium"})
         req = {
             "protocol": 2,
             "client": "recycler",
             "slot": 0,
             "desktop_tab": True,
-            "tab_limit": True,
+            "native_finish": True,
         }
         self.store.configure({"parallelism": 1})
         with patch("paintwatch.bridge.open_normal_browser") as launch:
-            for invalid in ("https://example.org/", f"1000000000-{'a' * 32}"):
-                self.assertEqual(
-                    self.call(
-                        "/v1/next", {**req, "reuse_marker": invalid}, browser="zephium"
-                    )[0],
-                    409,
-                )
             initial = self.call("/v1/next", req, browser="zephium")[1]["job"]
             marker = initial["staging_url"].split("#")[1]
             self.call("/v1/result", {**initial, "error": "fixture"}, browser="zephium")
@@ -173,28 +166,52 @@ class BridgeTests(unittest.TestCase):
                 ],
                 1,
             )
-            result = self.call(
-                "/v1/next", {**req, "reuse_marker": marker}, browser="zephium"
-            )[1]["job"]
-            self.assertEqual(
-                result["staging_url"],
-                f"http://127.0.0.1:{self.bridge.port}/zephium-tab#{marker}",
-            )
-            self.assertEqual(self.bridge.status()["active"], 1)
             launch.assert_not_called()
+            with patch.object(
+                self.bridge.finished_tabs, "close_rows", return_value=[marker]
+            ):
+                self.call("/v1/close-tabs", {"markers": [marker]}, browser="zephium")
+            result = self.call("/v1/next", req, browser="zephium")[1]["job"]
+            self.assertIsNotNone(result)
+            launch.assert_called_once()
+
+    def test_targeted_close_releases_only_native_receipts(self):
+        m1, m2 = ("1700000000-" + c * 32 for c in "ab")
+        with self.store.db() as db:
+            db.executemany(
+                "INSERT INTO zephium_tabs VALUES(?,?)", [(m1, "one"), (m2, "two")]
+            )
+        with patch.object(
+            self.bridge.finished_tabs, "close_rows", return_value=[m2]
+        ) as native:
+            for markers in [[], ["PaintWatch"], ["x" * 32], [m1] * 129]:
+                self.assertEqual(
+                    self.call(
+                        "/v1/close-tabs", {"markers": markers}, browser="zephium"
+                    )[0],
+                    409,
+                )
+            native.assert_not_called()
+            self.assertEqual(
+                self.call("/v1/close-tabs", {"markers": [m1, m2]}, browser="zephium"),
+                (200, {"closed": [m2]}),
+            )
+            self.assertEqual(self.bridge.status("zephium")["zephium_markers"], [m1])
 
     def test_sweep_requires_matching_client_token_and_drains_native_launches(self):
         self.store.configure({"monitor_browser": "zephium"})
         req = {
             "protocol": 2,
             "desktop_tab": True,
-            "tab_limit": True,
+            "native_finish": True,
             "client": "native",
             "slot": 0,
         }
         with (
             patch("paintwatch.bridge.open_normal_browser") as launch,
-            patch("paintwatch.bridge.close_zephium_siblings", return_value=70) as close,
+            patch(
+                "paintwatch.bridge.close_zephium_siblings", return_value=(70, [])
+            ) as close,
         ):
             sweep = self.call("/v1/sweep", {"client": "native"}, browser="zephium")[1]
             self.assertIn(sweep["token"], sweep["url"])
@@ -242,7 +259,7 @@ class BridgeTests(unittest.TestCase):
             "client": "fixture",
             "slot": 0,
             "desktop_tab": True,
-            "tab_limit": True,
+            "native_finish": True,
         }
         with patch(
             "paintwatch.bridge.open_normal_browser",

@@ -6,7 +6,6 @@ const monitorBrowser = chrome.runtime.id === 'ncfenelmdhpeekoobppeemhmlhgaopck' 
 const CLEANUP_INTERVAL = 30 * 60 * 1000;
 const active = new Map();
 const liveTabs = new Map();
-const reserving = new Set();
 let cleaning = false, cleanupEpoch = 0;
 let cleanedLegacy = false;
 let cleanedRules = false;
@@ -94,13 +93,18 @@ async function collectTab(tab, documentId, job, deadline) {
   }
   throw new Error('Время проверки истекло');
 }
-function zephiumCloseUrl(owned) {
-  if (!stageExpiry(owned.stagingUrl)) return '';
-  return chrome.runtime.getURL('close.html') + new URL(owned.stagingUrl).hash;
+const finishPrefix = BASE + '/zephium-finish/';
+function finishMarker(url, prefix) {
+  if (!url?.startsWith(prefix)) return '';
+  const marker = url.slice(prefix.length);
+  return /^\d{10}-[0-9a-f]{32}$/.test(marker) ? marker : '';
+}
+function stagingMarker(owned) {
+  return finishMarker(owned.stagingUrl, BASE + '/zephium-tab#');
 }
 function ownsAddress(owned, url) {
   if (!url) return false;
-  if (url === owned.stagingUrl || url === zephiumCloseUrl(owned)) return true;
+  if (url === owned.stagingUrl || url === chrome.runtime.getURL('close.html') + '#' + stagingMarker(owned)) return true;
   try {
     const actual = PaintWatchExtract.ref(url), expected = PaintWatchExtract.ref(owned.url);
     return actual.market === expected.market && actual.article === expected.article && actual.variant === expected.variant;
@@ -119,49 +123,25 @@ async function zephiumAddress(tab) {
   return frames.find(frame => frame.frameId === 0)?.result || '';
 }
 async function finishZephiumTab(owned) {
-  const key = `check_tab_${owned.id}`;
   if (!await bounded(clearMedia(owned), 1200).catch(() => false)) cleanedRules = false;
-  const page = zephiumCloseUrl(owned);
-  let tab = await zephiumTab(owned.id);
-  let url = await zephiumAddress(tab);
-  if (tab && !url) return false;
-  if (tab && ownsAddress(owned, url)) {
-    if (page && url !== page) {
-      // Persist before navigation: the closing page verifies both sender ID and nonce.
-      await chrome.storage.session.set({[key]: owned});
-      if (await zephiumAddress(await zephiumTab(owned.id)) !== url) return false;
-      await bounded(chrome.tabs.update(owned.id, {url: page}), 1200).catch(() => {});
-      for (let i = 0; i < 8; i++) {
-        tab = await zephiumTab(owned.id);
-        url = await zephiumAddress(tab);
-        if (!tab || !ownsAddress(owned, url)) break;
-        if (i === 3 && url !== page && !tab.pendingUrl) {
-          // Some WebView2 versions acknowledge tabs.update without navigating.
-          await bounded(chrome.scripting.executeScript({target: {tabId: owned.id},
-            args: [url, page], func: (expected, target) => {
-              if (location.href === expected) location.replace(target);
-            }}), 1200).catch(() => {});
-        }
-        await pause(100);
-      }
+  const marker = stagingMarker(owned);
+  if (!marker) return false;
+  const target = finishPrefix + marker;
+  const tab = await zephiumTab(owned.id);
+  const url = await zephiumAddress(tab);
+  if (!tab || tab.pendingUrl || url === target || !ownsAddress(owned, url)) return false;
+  try {
+    // Navigate within the checked document. Do not ask WebView2 to create an extension page.
+    await bounded(chrome.scripting.executeScript({target: {tabId: owned.id}, args: [url, target],
+      func: (expected, next) => { if (location.href === expected) location.replace(next); }}), 1200);
+  } catch {
+    const current = await zephiumTab(owned.id);
+    if (current && !current.pendingUrl && current.url === url) {
+      await bounded(chrome.tabs.update(owned.id, {url: target}), 1200).catch(() => {});
     }
   }
-  const marker = page && new URL(page).hash.slice(1);
-  if (!marker) return false;
-  const proof = 'close_proof_' + marker;
-  if ((await chrome.storage.session.get(proof))[proof] !== owned.id) return false;
-  tab = await zephiumTab(owned.id);
-  if (tab && page === tab.url && !tab.pendingUrl) {
-    // Only a committed, nonce-verified extension page can authorize removal.
-    await bounded(chrome.tabs.remove(owned.id), 1200).catch(() => {});
-    tab = await zephiumTab(owned.id);
-  }
-  if (tab) return false;
-  const {client} = await chrome.storage.local.get('client');
-  if (!client) return false;
-  await api('/v1/tab-closed', {client, marker});
-  await chrome.storage.session.remove([key, proof]);
-  return true;
+  // The native sidebar supplies the closure receipt, even if tabs.query loses the WebView.
+  return false;
 }
 const closingZephiumTabs = new Map();
 function closeZephiumTab(owned) {
@@ -192,9 +172,10 @@ async function closeOwned(owned, key, force = false) {
   }
   if (key && rulesCleared) await chrome.storage.session.remove(key);
 }
+let lastMissingMarkers = '', retryNativeAt = 0;
 async function cleanupTabs(retained) {
   const saved = await chrome.storage.session.get(null);
-  const live = new Set([...reserving, ...[...liveTabs.values()].map(tab => tab.id)]);
+  const live = new Set([...liveTabs.values()].map(tab => tab.id));
   const orphans = Object.entries(saved).filter(([key, owned]) =>
     /^(?:check_tab_\d+|tab_(?:wb|ozon)_\d+)$/.test(key) && !live.has(owned.id));
   const pendingClose = [];
@@ -212,11 +193,38 @@ async function cleanupTabs(retained) {
   }));
   if (monitorBrowser === 'zephium') {
     const tabs = await bounded(chrome.tabs.query({}), 1200);
-    await Promise.all(tabs.map(tab => {
-      const url = tab.pendingUrl || tab.url;
+    const markers = new Set(pendingClose.map(stagingMarker).filter(Boolean));
+    const activeMarkers = new Set([...liveTabs.values()].map(stagingMarker));
+    for (const marker of retained || []) if (!activeMarkers.has(marker)) markers.add(marker);
+    for (const tab of tabs) {
+      if (live.has(tab.id) || tab.pendingUrl) continue;
+      const url = tab.url;
+      const finished = finishMarker(url, finishPrefix);
+      if (finished) { markers.add(finished); continue; }
+      const legacy = finishMarker(url, chrome.runtime.getURL('close.html') + '#');
       const expiry = stageExpiry(url);
-      if (expiry && (!retained || retained.includes(new URL(url).hash.slice(1))) && expiry < Date.now() && !saved[`check_tab_${tab.id}`] && !live.has(tab.id)) return closeOwned({id: tab.id, stagingUrl: url});
-    }));
+      if (legacy || (expiry && expiry < Date.now() && !saved[`check_tab_${tab.id}`])) {
+        const marker = legacy || finishMarker(url, BASE + '/zephium-tab#');
+        await closeZephiumTab({id: tab.id, stagingUrl: BASE + '/zephium-tab#' + marker});
+        markers.add(marker);
+      }
+    }
+    const batch = [...markers].slice(0, 128);
+    const signature = batch.slice().sort().join(' ');
+    if (batch.length && (signature !== lastMissingMarkers || Date.now() >= retryNativeAt)) {
+      const {closed} = await api('/v1/close-tabs', {markers: batch}, 16000);
+      if (!Array.isArray(closed)) throw new Error('Обновите приложение PaintWatch до 0.4.19');
+      lastMissingMarkers = closed.length ? '' : signature;
+      retryNativeAt = Date.now() + 4000;
+      const receipts = new Set(closed);
+      for (let i = pendingClose.length - 1; i >= 0; i--) {
+        const owned = pendingClose[i], marker = stagingMarker(owned);
+        if (receipts.has(marker)) {
+          await chrome.storage.session.remove([owned.key || `check_tab_${owned.id}`, 'close_proof_' + marker]);
+          pendingClose.splice(i, 1);
+        }
+      }
+    }
   }
   if (!cleanedLegacy) {
     for (const owned of Object.values(saved.ownedTabs || {})) if (!live.has(owned.id)) await closeOwned(owned);
@@ -378,29 +386,10 @@ async function openJob(job, slot, deadline) {
   const navigationDeadline = Math.min(deadline, Date.now() + Math.min(12000, job.timeout_ms * 0.6));
   return waitForDocument(tab.id, job, navigationDeadline);
 }
-async function prepareReuse(owned) {
-  const page = zephiumCloseUrl(owned);
-  const tab = await zephiumTab(owned.id);
-  if (!page || !tab || tab.pendingUrl || tab.url !== page) return null;
-  const stage = owned.stagingUrl;
-  const marker = new URL(stage).hash.slice(1);
-  await chrome.storage.session.remove('close_proof_' + marker);
-  await bounded(chrome.tabs.update(tab.id, {url: stage}), 1200).catch(() => {});
-  const found = await findDesktopTab(stage, Date.now() + 2000);
-  if (found.id !== owned.id) return null;
-  await chrome.storage.session.set({[`check_tab_${tab.id}`]: {id: tab.id, stagingUrl: stage}});
-  return marker;
-}
-async function runSlot(slot, client, reuse) {
+async function runSlot(slot, client) {
   let job;
   try {
-    let reuseMarker;
-    if (reuse) {
-      reserving.add(reuse.id);
-      reuseMarker = await prepareReuse(reuse);
-      if (!reuseMarker) return;
-    }
-    ({job} = await api('/v1/next', {protocol: 2, client, slot, desktop_tab: monitorBrowser === 'zephium', tab_limit: true, reuse_marker: reuseMarker}));
+    ({job} = await api('/v1/next', {protocol: 2, client, slot, desktop_tab: monitorBrowser === 'zephium', native_finish: true}));
     if (!job) return;
     const deadline = Date.now() + job.timeout_ms;
     await showStatus(`Проверяется ${job.market}: ${job.article} · активных слотов: ${active.size}`);
@@ -419,7 +408,6 @@ async function runSlot(slot, client, reuse) {
     }
     await showStatus(e.message || 'Нет связи с PaintWatch. Проверьте, что приложение запущено');
   } finally {
-    if (reuse) reserving.delete(reuse.id);
     const owned = liveTabs.get(slot);
     if (owned) {
       await closeOwned(owned, owned.key);
@@ -442,7 +430,7 @@ async function tick() {
       await showStatus('Подключено. Для мониторинга выбран другой браузер');
       return;
     }
-    if (monitorBrowser === 'zephium' && !status.zephium_tab_limit) throw new Error('Для Zephium обновите приложение PaintWatch до 0.4.18');
+    if (monitorBrowser === 'zephium' && !status.zephium_native_finish) throw new Error('Для Zephium обновите приложение PaintWatch до 0.4.19');
     const client = config.client || crypto.randomUUID();
     if (!config.client) await chrome.storage.local.set({client});
     if (await cleanupBrowser(config)) return;
@@ -454,21 +442,12 @@ async function tick() {
     let remaining = Math.min(status.ready ?? capacity, capacity - (status.active ?? 0));
     let fresh = Math.max(0, capacity - Math.max(active.size + pendingClose.length, monitorBrowser === 'zephium' ? status.zephium_outstanding || 0 : 0));
     if (monitorBrowser === 'zephium' && !fresh && !active.size) await showStatus('Достигнут лимит вкладок Zephium. Проверьте вкладки и подтверждение их закрытия в настройках PaintWatch');
-    if (pendingClose.length) await showStatus(`Zephium: ожидают закрытия ${pendingClose.length} проверочных вкладок. Повторяем закрытие`);
-    const reusable = [];
-    if (status.zephium_reuse_stage && pendingClose.length) {
-      const tabs = await bounded(chrome.tabs.query({}), 1200);
-      for (const owned of pendingClose) {
-        if (tabs.some(tab => tab.id === owned.id && !tab.pendingUrl && tab.url && tab.url === zephiumCloseUrl(owned))) reusable.push(owned);
-      }
-    }
-    for (let slot = 0; slot < capacity && remaining > 0; slot++) {
+    if (pendingClose.length) await showStatus(`Zephium: ожидают закрытия ${pendingClose.length} проверочных вкладок. Оставьте боковую панель Zephium открытой`);
+    for (let slot = 0; slot < capacity && remaining > 0 && fresh > 0; slot++) {
       if (active.has(slot)) continue;
-      const reuse = reusable.pop();
-      if (!reuse && !fresh) break;
-      if (!reuse) fresh--;
+      fresh--;
       remaining--;
-      const task = runSlot(slot, client, reuse);
+      const task = runSlot(slot, client);
       active.set(slot, task);
       task.then(refill => { active.delete(slot); if (refill && !cleaning) schedule(0); }, () => { active.delete(slot); });
     }
@@ -487,20 +466,6 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
       stageReports.set(sender.url, sender.tab.id);
     }
     reply({ok:true}); return;
-  }
-  if (message.type === 'paintwatch.closeReady') {
-    const id = sender.tab?.id;
-    if (monitorBrowser !== 'zephium' || sender.id !== chrome.runtime.id || sender.frameId !== 0 || !Number.isInteger(id)) {
-      reply({ok: false}); return;
-    }
-    const key = `check_tab_${id}`;
-    chrome.storage.session.get(key).then(async saved => {
-      const owned = saved[key];
-      const ok = Boolean(owned && owned.id === id && sender.url && sender.url === zephiumCloseUrl(owned));
-      if (ok) await chrome.storage.session.set({['close_proof_' + new URL(sender.url).hash.slice(1)]: id});
-      reply({ok});
-    }).catch(() => reply({ok: false}));
-    return true;
   }
   if (message.type === 'paintwatch.connect') {
     chrome.storage.local.set({key: message.key.trim(), enabled: true}).then(async () => {
