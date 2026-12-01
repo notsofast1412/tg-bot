@@ -60,7 +60,11 @@ def click_named(terms,secs=7,optional=False):
  raise RuntimeError('Missing '+str(terms)+' visible: '+str([(x.element_info.control_type,x.window_text()[:65]) for x in elements() if x.window_text()][:170]))
 open_normal_browser('http://127.0.0.1:18765/qa-home','zephium')
 time.sleep(6)
-click_named(['Skip setup'],3,True)
+if click_named(['Get started ↵','Get started'],6,True):
+ click_named(['Skip setup'],5,True)
+ time.sleep(1)
+open_normal_browser('http://127.0.0.1:18765/qa-home','zephium')
+time.sleep(2)
 if not click_named(['Manage extensions','Extensions…'],2,True):
  if click_named(['Utilities'],2,True):
   click_named(['Manage extensions','Extensions…'])
