@@ -14,6 +14,8 @@ events=queue.Queue(); stages=queue.Queue()
 class Handler(http.server.BaseHTTPRequestHandler):
  def do_GET(self):
   body=b'<!doctype html><title>QA local page</title><h1>PaintWatch fixture</h1>'
+  if self.path=='/zephium-tab':
+   body=b'<title>PW native close probe</title><h1>PaintWatch native tab</h1>'
   if self.path=='/qa-stage':
    try: body=stages.get_nowait().encode()
    except queue.Empty:body=b''
@@ -114,4 +116,11 @@ for i in range(3):
  stages.put(url);open_normal_browser(url,'zephium')
  result=events.get(timeout=30);print('Native result',i,result,flush=True)
  assert result['done'] and result['absent']
+ for _ in range(10):
+  items=[x.window_text() for x in elements() if x.element_info.control_type=='ListItem']
+  if not any('PW native close probe' in name or 'завершение проверки' in name for name in items):break
+  time.sleep(.4)
+ assert any(name=='QA local page' for name in items), items[:12]
+ assert not any('PW native close probe' in name or 'завершение проверки' in name for name in items),items[:12]
+ print('Confirmed in Zephium sidebar',i,flush=True)
 print('Three sequential Zephium tabs closed in the real host.',flush=True)
