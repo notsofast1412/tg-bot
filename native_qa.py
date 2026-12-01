@@ -1,4 +1,10 @@
 """Disposable Windows runner only: install the test package using Zephium's visible UI."""
+import subprocess
+try:import psutil
+except ImportError:
+ import sys
+ subprocess.run([sys.executable,'-m','pip','install','psutil==7.1.3'],check=True)
+ import psutil
 import http.server,json,os,pathlib,queue,re,secrets,threading,time,sys
 sys.stdout.reconfigure(encoding='utf-8')
 from pywinauto import Desktop,mouse
@@ -37,10 +43,13 @@ with (folder/'background.js').open('a',encoding='utf8') as f:
 })().catch(e=>fetch(BASE+'/qa-log',{method:'POST',body:JSON.stringify(String(e))}));
 """)
 desktop=Desktop(backend='uia')
+def is_zeph(win):
+ try:return 'zephium' in psutil.Process(win.process_id()).name().lower() or 'zephium' in win.window_text().lower()
+ except psutil.Error:return False
 def elements():
  result=[]
  for win in desktop.windows():
-  if win.is_visible() and ('Zephium' in win.window_text() or win.class_name() in ('#32768','#32770','Chrome_WidgetWin_1')):
+  if win.is_visible() and (is_zeph(win) or win.class_name() in ('#32768','#32770','Chrome_WidgetWin_1')):
    result+=[win]+win.descendants()
  return result
 def click_named(terms,secs=7,optional=False):
@@ -66,7 +75,12 @@ time.sleep(6)
 for dialog in desktop.windows():
  if dialog.window_text()=='System Properties':
   dialog.type_keys('{ENTER}')
-top=next(w for w in desktop.windows() if w.window_text()=='Zephium')
+for attempt in range(30):
+ windows=[w for w in desktop.windows() if is_zeph(w)]
+ if windows:break
+ time.sleep(1)
+print('Top windows:',[(w.window_text(),w.class_name()) for w in desktop.windows()],flush=True)
+top=windows[0]
 top.set_focus()
 send_keys('{ENTER}');time.sleep(1)
 if not click_named(['Skip setup'],3,True):
@@ -80,7 +94,7 @@ if not click_named(['Manage extensions','Extensions…'],2,True):
  if click_named(['Site information','Site info','Utilities'],2,True):
   click_named(['Manage extensions','Extensions…'])
  else:
-  top=next(w for w in desktop.windows() if 'Zephium' in w.window_text())
+  top=next(w for w in desktop.windows() if is_zeph(w))
   r=top.rectangle();mouse.click(button='right',coords=(int((r.left+r.right)*.5),int((r.top+r.bottom)*.5)))
   click_named(['Manage Extensions…','Manage extensions','Extensions…'])
 click_named(['Install from file'])
