@@ -1,0 +1,24 @@
+name: Publish PaintWatch 0.4.18 Windows test archive
+on:
+  push:
+    branches: [delivery/paintwatch-0.4.18-windows]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download the verified build and attach it to its prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          file=PaintWatch-0.4.18-Windows-x64.zip
+          gh api "repos/$GH_REPO/actions/artifacts/15466420520/zip" > "$file"
+          echo "4a973f0f7ecde3afe07bc93dc338fa9fdd74d49252b9d0b81405f0e72c487677  $file" | sha256sum -c -
+          gh release create paintwatch-0.4.18-test "$file" \
+            --target 887aa1f64204a67f01e65ee10608270efa8e9191 \
+            --prerelease --latest=false --title 'PaintWatch 0.4.18 для Windows x64 — тестовая сборка' \
+            --notes 'В Zephium кнопка закрывает вкладки в боковой панели проверочного окна. Включённая автоочистка использует тот же способ раз в 30 минут. Число проверочных вкладок ограничено настройкой параллельности. Закройте PaintWatch через «Выход», распакуйте весь архив и обновите extension-Zephium. База товаров под прежним пользователем Windows подхватывается автоматически.'
