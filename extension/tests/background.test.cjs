@@ -6,7 +6,7 @@ const vm = require('node:vm');
 const {webcrypto: crypto} = require('node:crypto');
 const {FakeClock, flush} = require('./fake_clock.cjs');
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-function environment({browserId, userAgent = '', browserSelected = true, desktopStages = [], ready, monitoring = true, existing, count = 1, parallelism = 1, hold = false, stale = false, timeout = 1000, clock, local: initialLocal = {}} = {}) {
+function environment({browserId, userAgent = '', browserSelected = true, reuseStages = false, desktopStages = [], ready, monitoring = true, existing, count = 1, parallelism = 1, hold = false, stale = false, timeout = 1000, clock, local: initialLocal = {}} = {}) {
   const calls = [], created = [], changed = [], closed = [], pending = [], ruleUpdates = [], rules = new Map(), documents = new Map(), tabs = new Map();
   const local = {key: 'fixture', enabled: true, ...initialLocal}, session = {};
   let reads = 0, nextTabId = 2, onMessage;
@@ -24,7 +24,9 @@ function environment({browserId, userAgent = '', browserSelected = true, desktop
     fetch: async (url, options) => {
       assert.equal(new URL(url).origin, 'http://127.0.0.1:18765');
       calls.push({url, browser: options.headers['X-PaintWatch-Browser'], body: options.body ? JSON.parse(options.body) : null});
-      const data = url.endsWith('/status') ? {protocol: 2, zephium_desktop_tabs: true, browser_selected: browserSelected, ready, monitoring, parallelism, wb_price_kind: 'wb_wallet', availability_status: true} : url.endsWith('/next') ? {job: jobs.shift() || null} : {ok: true};
+      const payload = calls.at(-1).body;
+      if (jobs[0] && payload?.reuse_marker) jobs[0].staging_url = 'http://127.0.0.1:18765/zephium-tab#' + payload.reuse_marker;
+      const data = url.endsWith('/status') ? {protocol: 2, zephium_desktop_tabs: true, zephium_reuse_stage: reuseStages, browser_selected: browserSelected, ready, monitoring, parallelism, wb_price_kind: 'wb_wallet', availability_status: true} : url.endsWith('/next') ? {job: jobs.shift() || null} : {ok: true};
       return {ok: true, json: async () => data};
     },
     chrome: {
@@ -71,7 +73,7 @@ function environment({browserId, userAgent = '', browserSelected = true, desktop
   // Exercise the scheduler explicitly; never leave real polling timers behind in tests.
   vm.runInContext('schedule = () => {}', context);
   const settle = async () => { await vm.runInContext('Promise.all([...active.values()])', context); };
-  return {context, calls, created, changed, closed, local, session, pending, ruleUpdates, rules, settle, tabs, message: message => new Promise(reply => onMessage(message, {}, reply))};
+  return {context, calls, created, changed, closed, local, session, pending, ruleUpdates, rules, settle, tabs, message: (message, sender = {}) => new Promise(reply => onMessage(message, sender, reply))};
 }
 test('background sends a leased result before images finish loading', async () => {
   const e = environment();
@@ -571,4 +573,82 @@ test('Zephium adopts only the native tab assigned to each lease and closes it af
     assert.ok(e.tabs.has(12));
     assert.equal(e.ruleUpdates.length > 0, lightweight);
   }
+});
+
+const zephiumId = 'ncfenelmdhpeekoobppeemhmlhgaopck';
+function desktopStage(letter) {
+  return 'http://127.0.0.1:18765/zephium-tab#' + (Math.floor(Date.now()/1000)+60) + '-' + letter.repeat(32);
+}
+test('Zephium completes three sequential checks when tabs.remove never acknowledges ordinary webpages', async () => {
+  const stages = ['a','b','c'].map(desktopStage);
+  const e = environment({browserId:zephiumId, count:3, parallelism:1, desktopStages:stages});
+  e.tabs.set(1, {id:1,url:'https://www.ozon.ru/product/1/'});
+  e.context.chrome.tabs.remove = () => new Promise(() => {});
+  const navigate = e.context.chrome.tabs.update;
+  let selfCloses = 0;
+  e.context.chrome.scripting = {executeScript: async ({target:{tabId},args:[from,to]}) => {
+    assert.equal(e.tabs.get(tabId).url,from);
+    await navigate(tabId,{url:to});
+  }};
+  e.context.chrome.tabs.update = async (id, {url}) => {
+    await navigate(id,{url});
+    const closePage = vm.createContext({
+      chrome:{runtime:{sendMessage:message => e.message(message,{id:zephiumId,frameId:0,url,tab:{id}})}},
+      window:{addEventListener:(_,fn)=>queueMicrotask(fn),close:()=>{selfCloses++;e.tabs.delete(id);}},
+    });
+    vm.runInContext(fs.readFileSync(path.join(__dirname,'..','close.js'),'utf8'),closePage);
+  };
+  for (const [i,url] of stages.entries()) {
+    e.tabs.set(i+11,{id:i+11,url});
+    await e.context.tick(); await e.settle();
+    assert.equal(selfCloses,i+1);
+    assert.deepEqual([...e.tabs.keys()],[1]);
+    assert.equal(e.calls.filter(c=>c.url.endsWith('/result') && c.body.price===35000).length,i+1);
+  }
+});
+test('Zephium keeps ownership when removal is a no-op and retries without accumulating tabs', async () => {
+  const stage=desktopStage('a'), e=environment({browserId:zephiumId,count:2,desktopStages:[stage,desktopStage('b')]});
+  e.tabs.set(10,{id:10,url:stage});
+  e.context.chrome.scripting={executeScript:async({target,args})=>e.context.chrome.tabs.update(target.tabId,{url:args[1]})};
+  e.context.chrome.tabs.remove=async()=>{};
+  await e.context.tick(); await e.settle();
+  assert.ok(e.session.check_tab_10);
+  await e.context.tick(); await e.settle();
+  assert.equal(e.calls.filter(c=>c.url.endsWith('/next')).length,1);
+  const key='check_tab_10', url=e.tabs.get(10).url;
+  for (const sender of [{id:zephiumId,frameId:1,url,tab:{id:10}}, {id:zephiumId,frameId:0,url,tab:{id:21}}, {id:zephiumId,frameId:0,url:url+'x',tab:{id:10}}]) {
+    assert.equal((await e.message({type:'paintwatch.closeReady'},sender)).ok,false);
+  }
+  e.context.chrome.tabs.remove=async id=>e.tabs.delete(id);
+  await e.context.cleanupTabs(); assert.equal(e.session[key],undefined);
+  assert.equal(e.tabs.has(10),false);
+});
+test('a failed optional Zephium sweep never indefinitely pauses monitoring',async()=>{
+  const e=environment({browserId:zephiumId,count:0,local:{cleanupRequested:true}});
+  e.tabs.set(10,{id:10,url:'https://example.com/',active:true});
+  e.tabs.set(11,{id:11,url:'https://example.org/'});
+  e.context.chrome.tabs.remove=async()=>{};
+  await e.context.tick(); await e.settle();
+  assert.equal(e.local.cleanupRequested,false);
+  assert.ok(e.calls.some(c=>c.url.endsWith('/next')));
+  assert.equal(e.tabs.size,2);
+});
+
+test('Zephium reuses one owned closing page for the next job when the host keeps the tab alive', async () => {
+  const stage=desktopStage('a');
+  const e=environment({browserId:zephiumId, count:3, desktopStages:[stage], reuseStages:true});
+  e.context.chrome.scripting={executeScript:async({target,args})=>{
+    assert.equal(e.tabs.get(target.tabId).url,args[0]);
+    await e.context.chrome.tabs.update(target.tabId,{url:args[1]});
+  }};
+  e.context.chrome.tabs.remove=async()=>{};
+  e.tabs.set(10,{id:10,url:stage});
+  e.tabs.set(11,{id:11,url:'https://www.ozon.ru/product/1/'});
+  for (let i=1;i<=3;i++){
+    await e.context.tick();await e.settle();
+    assert.equal(e.calls.filter(c=>c.url.endsWith('/result') && c.body.price===35000).length,i);
+    assert.equal(e.tabs.size,2);
+    assert.equal(e.tabs.get(11).url,'https://www.ozon.ru/product/1/');
+  }
+  assert.equal(e.calls.filter(c=>c.url.endsWith('/next') && c.body.reuse_marker).length,2);
 });

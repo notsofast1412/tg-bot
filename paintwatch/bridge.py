@@ -117,6 +117,7 @@ class BrowserBridge:
             "selected_browser": selected,
             "browser_selected": True,
             "zephium_desktop_tabs": True,
+            "zephium_reuse_stage": True,
             "monitoring": monitoring or manual > 0,
             "manual": manual,
             "parallelism": capacity,
@@ -141,7 +142,14 @@ class BrowserBridge:
             },
         }
 
-    def job(self, client="local", slot=0, browser="legacy", desktop_tab=False):
+    def job(
+        self,
+        client="local",
+        slot=0,
+        browser="legacy",
+        desktop_tab=False,
+        reuse_marker=None,
+    ):
         if not isinstance(client, str) or not re.fullmatch(
             r"[a-zA-Z0-9_-]{1,80}", client
         ):
@@ -221,8 +229,17 @@ class BrowserBridge:
                 wb_dest=settings["wb_dest"],
             )
             if browser == "zephium" and desktop_tab:
+                marker = f"{job['expires']}-{secrets.token_hex(16)}"
+                if reuse_marker is not None:
+                    if not isinstance(reuse_marker, str) or not re.fullmatch(
+                        r"[0-9]{10}-[0-9a-f]{32}", reuse_marker
+                    ):
+                        raise ValueError("Неверная метка вкладки")
+                    if not now < int(reuse_marker[:10]) <= now + 300:
+                        raise ValueError("Метка вкладки устарела")
+                    marker = reuse_marker
                 job["staging_url"] = (
-                    f"http://127.0.0.1:{self.port}/zephium-tab#{job['expires']}-{secrets.token_hex(16)}"
+                    f"http://127.0.0.1:{self.port}/zephium-tab#{marker}"
                 )
             db.execute(
                 "INSERT INTO check_jobs VALUES(?,?,?,?,?,?)",
@@ -243,7 +260,7 @@ class BrowserBridge:
                     p["id"],
                 ),
             )
-            if "staging_url" in job:
+            if "staging_url" in job and reuse_marker is None:
                 open_normal_browser(job["staging_url"], "zephium")
             return job
 
@@ -508,6 +525,7 @@ class BrowserBridge:
                                     payload.get("slot"),
                                     self.browser(),
                                     desktop_tab=payload.get("desktop_tab") is True,
+                                    reuse_marker=payload.get("reuse_marker"),
                                 )
                             },
                         )

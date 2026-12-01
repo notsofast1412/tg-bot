@@ -126,6 +126,28 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(self.store.product(first["id"])["price"], 268300)
         self.assertEqual(Store(self.temp.name).setting("monitor_browser"), "zephium")
 
+    def test_verified_reuse_stage_claims_one_card_without_launching_another_tab(self):
+        self.store.configure({"monitor_browser": "zephium"})
+        req = {"protocol": 2, "client": "recycler", "slot": 0, "desktop_tab": True}
+        marker = f"{int(time.time()) + 180}-{'a' * 32}"
+        with patch("paintwatch.bridge.open_normal_browser") as launch:
+            for invalid in ("https://example.org/", f"1000000000-{'a' * 32}"):
+                self.assertEqual(
+                    self.call(
+                        "/v1/next", {**req, "reuse_marker": invalid}, browser="zephium"
+                    )[0],
+                    409,
+                )
+            result = self.call(
+                "/v1/next", {**req, "reuse_marker": marker}, browser="zephium"
+            )[1]["job"]
+            self.assertEqual(
+                result["staging_url"],
+                f"http://127.0.0.1:{self.bridge.port}/zephium-tab#{marker}",
+            )
+            self.assertEqual(self.bridge.status()["active"], 1)
+            launch.assert_not_called()
+
     def test_failed_native_launch_keeps_manual_request_and_releases_slot(self):
         self.store.configure({"monitor_browser": "zephium", "monitoring": 0})
         pid = self.store.products()[0]["id"]
