@@ -1,8 +1,9 @@
+const cleanupResult = document.getElementById('cleanupResult');
 const key = document.getElementById('key');
 const status = document.getElementById('status');
 const lightweight = document.getElementById('lightweight');
 const autoCleanup = document.getElementById('autoCleanup');
-chrome.storage.local.get(['key', 'status', 'lightweight', 'autoCleanup']).then(saved => { key.value = saved.key || ''; status.textContent = saved.status || 'Вставьте код подключения'; lightweight.checked = saved.lightweight !== false; autoCleanup.checked = saved.autoCleanup !== false; });
+chrome.storage.local.get(['key', 'status', 'lightweight', 'autoCleanup', 'lastCleanupMessage']).then(saved => { cleanupResult.textContent = saved.lastCleanupMessage || ''; key.value = saved.key || ''; status.textContent = saved.status || 'Вставьте код подключения'; lightweight.checked = saved.lightweight !== false; autoCleanup.checked = saved.autoCleanup !== false; });
 autoCleanup.onchange = async () => {
   try {
     await chrome.storage.local.set({autoCleanup: autoCleanup.checked});
@@ -34,7 +35,7 @@ document.getElementById('cleanup').onclick = async () => {
     status.textContent = result?.ok ? 'Очистка запрошена. Новые проверки приостанавливаются' : result?.error || 'Расширение не ответило';
   } catch { status.textContent = 'Не удалось запустить очистку вкладок'; }
 };
-chrome.storage.onChanged.addListener(changes => { if (changes.status) status.textContent = changes.status.newValue; });
+chrome.storage.onChanged.addListener(changes => { if (changes.lastCleanupMessage) cleanupResult.textContent = changes.lastCleanupMessage.newValue; if (changes.status) status.textContent = changes.status.newValue; });
 
 async function diagnoseActiveTab() {
   // Zephium binds an active-tab query to the inspected WebView only inside the popup.

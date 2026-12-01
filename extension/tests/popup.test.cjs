@@ -5,7 +5,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 function popup(reply, {tabs, scripting} = {}) {
   const calls = [], saved = [], elements = {};
-  for (const id of ['key', 'status', 'lightweight', 'autoCleanup', 'cleanup', 'connect', 'check', 'open', 'diagnose', 'report']) {
+  for (const id of ['key', 'status', 'cleanupResult', 'lightweight', 'autoCleanup', 'cleanup', 'connect', 'check', 'open', 'diagnose', 'report']) {
     elements[id] = {value: '', textContent: '', hidden: true, focus() {}, select() { this.selected = true; }};
   }
   const context = vm.createContext({URL, document: {getElementById: id => elements[id]},

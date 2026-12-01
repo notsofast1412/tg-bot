@@ -365,6 +365,12 @@ class Window:
         ttk.Button(
             form, text="Открыть папку расширения", command=self.open_extension
         ).grid(row=8, column=1, sticky="w", padx=16, pady=6)
+        self.zephium_reset = ttk.Button(
+            form,
+            text="Подтвердить ручное закрытие вкладок",
+            command=self.confirm_zephium_closed,
+        )
+        self.zephium_reset.grid(row=8, column=2, sticky="w")
         self.extension_status = tk.StringVar(value="Расширение ещё не подключено")
         ttk.Label(
             self.settings_tab, textvariable=self.extension_status, style="Muted.TLabel"
@@ -502,6 +508,14 @@ class Window:
             if connected
             else f"Ожидаем расширение · {self.monitor_browser.get()}"
         )
+        if load["zephium_outstanding"]:
+            self.extension_status.set(
+                self.extension_status.get()
+                + f" · ждут подтверждения закрытия: {load['zephium_outstanding']}"
+            )
+            self.zephium_reset.grid()
+        else:
+            self.zephium_reset.grid_remove()
         self.telegram_status.set(
             self.store.setting("telegram_control_error")
             or self.store.setting("telegram_menu_error")
@@ -724,6 +738,19 @@ class Window:
         self.vault.clear()
         self.token.set("")
         self.token_status.set("Токен удалён")
+
+    def confirm_zephium_closed(self):
+        if not messagebox.askyesno(
+            "Вкладки Zephium",
+            "Вы закрыли все проверочные вкладки во всех окнах Zephium? Это разрешит PaintWatch открывать новые.",
+            parent=self.root,
+        ):
+            return
+        try:
+            self.bridge.confirm_closed_zephium_tabs()
+            self.refresh()
+        except ValueError as error:
+            messagebox.showerror("Zephium", str(error), parent=self.root)
 
     def copy_pairing(self):
         self.root.clipboard_clear()
