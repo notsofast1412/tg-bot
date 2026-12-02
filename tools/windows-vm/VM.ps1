@@ -1,6 +1,6 @@
 ﻿#requires -Version 5.1
 param(
-    [ValidateSet('Menu','Measure','Apply','Restore','ListApps','RemoveApps')][string]$Action = 'Menu',
+    [ValidateSet('Menu','Measure','Apply','Restore','ListApps','RemoveApps','Registry')][string]$Action = 'Menu',
     [ValidateRange(1,60)][int]$Samples = 12
 )
 $ErrorActionPreference = 'Stop'
@@ -9,41 +9,133 @@ $backup = Join-Path $folder 'original-settings.json'
 $personalize = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
 New-Item -ItemType Directory -Force $folder | Out-Null
 
+function Get-HostSample {
+    if (!('PaintWatchVM.HostCounters' -as [type])) {
+        Add-Type -Namespace PaintWatchVM -Name HostCounters -MemberDefinition @'
+[System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+public struct Memory {
+    public uint Length, Load;
+    public ulong Total, Available, TotalPage, AvailablePage, TotalVirtual, AvailableVirtual, Extended;
+}
+[System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError=true)]
+public static extern bool GlobalMemoryStatusEx(ref Memory memory);
+[System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError=true)]
+public static extern bool GetSystemTimes(out ulong idle, out ulong kernel, out ulong user);
+'@
+    }
+    [uint64]$idle = 0; [uint64]$kernel = 0; [uint64]$user = 0
+    if (![PaintWatchVM.HostCounters]::GetSystemTimes([ref]$idle,[ref]$kernel,[ref]$user)) {
+        throw "GetSystemTimes: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())"
+    }
+    $mem = New-Object 'PaintWatchVM.HostCounters+Memory'
+    $mem.Length = [Runtime.InteropServices.Marshal]::SizeOf($mem)
+    if (![PaintWatchVM.HostCounters]::GlobalMemoryStatusEx([ref]$mem)) {
+        throw "GlobalMemoryStatusEx: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())"
+    }
+    [pscustomobject]@{Idle=$idle; Total=($kernel+$user); RAM=$mem.Total; Free=$mem.Available}
+}
+
+function Get-ProcessSample {
+    $snapshot = @{}
+    foreach ($proc in [Diagnostics.Process]::GetProcesses()) {
+        try {
+            if (!$proc.Id) { continue }
+            $start = $proc.StartTime.ToUniversalTime()
+            $snapshot["$($proc.Id)-$($start.Ticks)"] = [pscustomobject]@{
+                Name=$proc.ProcessName; Start=$start; Cpu=$proc.TotalProcessorTime.TotalSeconds; RAM=$proc.WorkingSet64
+            }
+        } catch [ComponentModel.Win32Exception] {
+            continue # Protected process.
+        } catch [InvalidOperationException] {
+            continue # Process ended during the snapshot.
+        } finally { $proc.Dispose() }
+    }
+    return $snapshot
+}
+
 function Measure-VM {
-    $cores = (Get-CimInstance Win32_ComputerSystem).NumberOfLogicalProcessors
-    $os = Get-CimInstance Win32_OperatingSystem
-    $loads = @()
-    $available = @()
+    $cores = [Environment]::ProcessorCount
     $groups = @{}
+    $previous = Get-ProcessSample
+    $boundary = [DateTime]::UtcNow
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $first = Get-HostSample
+    $minFree = $first.Free
     Write-Host "Снимаем $Samples отсчётов с интервалом 5 секунд."
     for ($i = 0; $i -lt $Samples; $i++) {
         Start-Sleep -Seconds 5
-        $loads += (Get-CimInstance Win32_PerfFormattedData_PerfOS_Processor -Filter "Name='_Total'").PercentProcessorTime
-        $available += (Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory).AvailableMBytes
-        foreach ($proc in (Get-CimInstance Win32_PerfFormattedData_PerfProc_Process)) {
-            if (!$proc.IDProcess -or $proc.Name -eq '_Total') { continue }
-            $name = $proc.Name -replace '#\d+$',''
-            if (!$groups.ContainsKey($name)) { $groups[$name] = @{Cpu=0.0; Memory=0.0} }
-            $groups[$name].Cpu += $proc.PercentProcessorTime / $cores
-            $groups[$name].Memory += $proc.WorkingSetPrivate / 1MB
+        $current = Get-ProcessSample
+        $nextBoundary = [DateTime]::UtcNow
+        $hostSample = Get-HostSample
+        $minFree = [Math]::Min($minFree,$hostSample.Free)
+        foreach ($key in $current.Keys) {
+            $proc = $current[$key]
+            if (!$groups.ContainsKey($proc.Name)) { $groups[$proc.Name] = @{Cpu=0.0; Memory=0.0} }
+            if ($previous.ContainsKey($key)) { $groups[$proc.Name].Cpu += $proc.Cpu - $previous[$key].Cpu }
+            elseif ($proc.Start -ge $boundary) { $groups[$proc.Name].Cpu += $proc.Cpu }
+            $groups[$proc.Name].Memory += $proc.RAM / 1MB
         }
+        $previous = $current
+        $boundary = $nextBoundary
     }
+    $timer.Stop()
+    $total = $hostSample.Total - $first.Total
+    if ($total -le 0) { throw 'Windows не обновила счётчик времени CPU. Повторите замер.' }
+    $cpu = 100 * (1 - ($hostSample.Idle - $first.Idle) / $total)
     $rows = foreach ($entry in $groups.GetEnumerator()) {
-        [pscustomobject]@{Process=$entry.Key; CPU_pct=[Math]::Round($entry.Value.Cpu/$Samples,1); Private_RAM_MiB=[Math]::Round($entry.Value.Memory/$Samples)}
+        [pscustomobject]@{Process=$entry.Key; CPU_pct=[Math]::Round(100*$entry.Value.Cpu/($timer.Elapsed.TotalSeconds*$cores),1); WorkingSet_MiB=[Math]::Round($entry.Value.Memory/$Samples)}
     }
     $report = [ordered]@{
-        Time=(Get-Date -Format o); Windows=$os.Caption; vCPU=$cores; Samples=$Samples
-        CPU_pct=[Math]::Round(($loads | Measure-Object -Average).Average,1)
-        RAM_total_MiB=[Math]::Round($os.TotalVisibleMemorySize/1024)
-        RAM_available_min_MiB=($available | Measure-Object -Minimum).Minimum
+        Time=(Get-Date -Format o); WindowsBuild=[Environment]::OSVersion.Version.Build; vCPU=$cores; Samples=$Samples
+        CPU_pct=[Math]::Round($cpu,1); RAM_total_MiB=[Math]::Round($hostSample.RAM/1MB)
+        RAM_available_min_MiB=[Math]::Round($minFree/1MB)
         Top_CPU=@($rows | Sort-Object CPU_pct -Descending | Select-Object -First 10)
-        Top_RAM=@($rows | Sort-Object Private_RAM_MiB -Descending | Select-Object -First 10)
+        Top_RAM=@($rows | Sort-Object WorkingSet_MiB -Descending | Select-Object -First 10)
     }
     $path = Join-Path $folder ("measure-" + (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + ".json")
     $report | ConvertTo-Json -Depth 4 | Set-Content -Encoding UTF8 $path
     Write-Host "CPU в среднем $($report.CPU_pct)%. Минимум доступной памяти $($report.RAM_available_min_MiB) МиБ."
     $report.Top_CPU | Format-Table -AutoSize | Out-Host
-    Write-Host "Полный отчёт с крупнейшими потребителями памяти сохранён в $path"
+    Write-Host "В отчёте рабочие наборы процессов суммируются по имени и могут включать общие страницы памяти. Короткие процессы между отсчётами могут не попасть в таблицу."
+    Write-Host "Полный отчёт: $path"
+}
+
+function Show-Registry {
+    $version = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+    $build = [int]$version.CurrentBuildNumber
+    $lines = @("Windows: сборка $build, $($version.EditionID), $($version.InstallationType)",
+        'Автозагрузка Run. Запись может быть отключена в диспетчере задач. Показаны только имена.')
+    foreach ($key in @('HKCU:\Software\Microsoft\Windows\CurrentVersion\Run',
+                        'HKLM:\Software\Microsoft\Windows\CurrentVersion\Run',
+                        'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run')) {
+        if (Test-Path -LiteralPath $key) {
+            foreach ($name in ((Get-Item -LiteralPath $key).GetValueNames() | Sort-Object)) {
+                if ($name) { $lines += "$key  |  $name" }
+            }
+        }
+    }
+    $policies = @(
+        @('HKLM:\SOFTWARE\Policies\Microsoft\Edge','StartupBoostEnabled'),
+        @('HKLM:\SOFTWARE\Policies\Microsoft\Edge','BackgroundModeEnabled'),
+        @('HKCU:\SOFTWARE\Policies\Microsoft\Edge','StartupBoostEnabled'),
+        @('HKCU:\SOFTWARE\Policies\Microsoft\Edge','BackgroundModeEnabled')
+    )
+    if ($version.InstallationType -eq 'Client' -and $build -ge 22000) {
+        $policies += ,@('HKLM:\SOFTWARE\Policies\Microsoft\Dsh','AllowNewsAndInterests')
+    } elseif ($version.InstallationType -eq 'Client' -and $build -ge 19041) {
+        $policies += ,@('HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Feeds','EnableFeeds')
+    }
+    $lines += 'Значения локальных политик. Отсутствующая запись означает, что здесь политика не задана.'
+    foreach ($pair in $policies) {
+        $value = $null
+        if (Test-Path -LiteralPath $pair[0]) { $value = (Get-Item -LiteralPath $pair[0]).GetValue($pair[1]) }
+        if ($null -eq $value) { $value = 'не задана' }
+        $lines += "$($pair[0])  |  $($pair[1]) = $value"
+    }
+    $path = Join-Path $folder ("registry-" + (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + ".txt")
+    $lines | Set-Content -Encoding UTF8 $path
+    $lines | Out-Host
+    Write-Host "Отчёт сохранён в $path"
 }
 
 function Edit-Effects([bool]$restore) {
@@ -118,6 +210,7 @@ function Review-Apps([bool]$remove) {
 }
 
 switch ($Action) {
+    Registry { Show-Registry }
     ListApps { Review-Apps $false }
     RemoveApps { Review-Apps $true }
     Measure { Measure-VM }
@@ -125,7 +218,7 @@ switch ($Action) {
     Restore { Edit-Effects $true }
     Menu {
         do {
-            Write-Host "`n1. Измерить CPU и память (~1 минута)`n2. Отключить анимацию элементов интерфейса и прозрачность`n3. Восстановить эти настройки`n4. Открыть список автозагрузки Windows`n5. Показать необязательные приложения`n6. Удалить необязательные приложения из списка`n7. Открыть список остальных установленных программ`n0. Выход"
+            Write-Host "`n1. Измерить CPU и память (~1 минута)`n2. Отключить анимацию элементов интерфейса и прозрачность`n3. Восстановить эти настройки`n4. Открыть список автозагрузки Windows`n5. Показать необязательные приложения`n6. Удалить необязательные приложения из списка`n7. Открыть список остальных установленных программ`n8. Отчёт по реестру и автозагрузке (только чтение)`n0. Выход"
             $choice = Read-Host 'Номер'
             try {
                 switch ($choice) {
@@ -136,6 +229,7 @@ switch ($Action) {
                     '5' { Review-Apps $false }
                     '6' { Review-Apps $true }
                     '7' { Start-Process 'ms-settings:appsfeatures' }
+                    '8' { Show-Registry }
                 }
             } catch { Write-Host $_.Exception.Message -ForegroundColor Red }
         } while ($choice -ne '0')
