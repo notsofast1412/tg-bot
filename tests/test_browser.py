@@ -483,6 +483,73 @@ class BrowserSessionTests(unittest.IsolatedAsyncioTestCase):
                     result and result["evidence"], "wb_sold_out_purchase_panel"
                 )
 
+    async def test_wb_stock_pair_for_displayed_article_without_semantic_controls(self):
+        ref = parse_ref("976676068", "wb")
+        # Reconstructed from the Belazo screenshot. The supplied source ends inside <head>.
+        card = "<main><h1>Аэрозольная краска для граффити фуксия, 2 штуки</h1><dl><dt>Артикул</dt><dd>976676068</dd></dl>"
+        panel = "<div><header><span>Нет в наличии</span></header><hr><div><span>В избранное</span></div><footer>ALLCITY</footer></div>"
+        await self.page.route(
+            "**/*",
+            lambda r: r.fulfill(
+                content_type="text/html; charset=utf-8", body=card + "</main>"
+            ),
+        )
+        await self.page.goto(ref.url)
+        await self.page.evaluate(
+            "window.chrome={runtime:{onMessage:{addListener:fn=>window.collectListener=fn}}}"
+        )
+        folder = Path(__file__).resolve().parent.parent / "extension"
+        for script in ("extractor.js", "content.js"):
+            await self.page.add_script_tag(path=str(folder / script))
+        self.store.add([ref], "Belazo", "#arton")
+        pid = self.store.products()[0]["id"]
+        self.store.failure(pid, PriceError("Время проверки истекло"), 600)
+        self.store.request_single_check(pid)
+        bridge = BrowserBridge(self.store, "fixture")
+        job = bridge.job()
+        result = await self.page.evaluate(
+            """([job,panel]) => {
+                setTimeout(()=>document.querySelector('main').insertAdjacentHTML('beforeend',panel),50);
+                return new Promise(resolve => collectListener({type:'paintwatch.collect',
+                    job:{...job,deadline:Date.now()+3000}}, {}, resolve));
+            }""",
+            [job, panel],
+        )
+        self.assertEqual(result["evidence"], "wb_sold_out_purchase_panel")
+        bridge.result({**result, "id": pid, "lease": job["lease"]})
+        product = self.store.product(pid)
+        self.assertEqual(
+            (product["status"], product["price"], product["failures"]),
+            ("Товар закончился", None, 0),
+        )
+        self.assertFalse(self.store.queue())
+        report = await self.page.evaluate(
+            "PaintWatchExtract.diagnose(document,PaintWatchExtract.ref(location.href))"
+        )
+        self.assertTrue(report["wbStock"]["paired"])
+        self.assertEqual(report["matched"]["kind"], "sold_out")
+        for fragment in (
+            card + '<section itemprop="description">' + panel + "</section>",
+            card + "<div><span>Нет в наличии</span> <span>В избранное</span></div>",
+            card.replace("976676068", "9766760689") + panel,
+            card + '<div class="recommendations">' + panel + "</div>",
+            card + '<div role="tooltip">' + panel + "</div>",
+            card + '<div aria-hidden="true">' + panel + "</div>",
+            card + panel + "<button>Добавить в корзину</button>",
+            card + panel + '<span class="mo-typography_colors_danger">531 ₽</span>',
+            card
+            + "<section><h2>Нет в наличии</h2></section><section>В избранное</section>",
+        ):
+            with self.subTest(fragment=fragment):
+                await self.page.evaluate(
+                    "html=>document.body.innerHTML=html+'</main>'", fragment
+                )
+                self.assertIsNone(
+                    await self.page.evaluate(
+                        "PaintWatchExtract.soldOut(document,PaintWatchExtract.ref(location.href))"
+                    )
+                )
+
     async def test_wb_sold_out_requires_current_visible_unavailable_offer(self):
         script = Path(__file__).resolve().parent.parent / "extension" / "extractor.js"
         await self.page.add_script_tag(path=str(script))

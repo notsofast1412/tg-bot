@@ -212,14 +212,62 @@
     }
     return sellers.size === 1 ? [...sellers][0] : '';
   }
-  function wbSoldOutPanel(doc) {
+  const wbStockSecondary = WB_SECONDARY + ', [class*="size-selector" i], [class*="sizeSelector" i], [role="option"], [role="listbox"], [class*="otherSeller" i]';
+  const wbText = value => (value || '').replace(/[\u200B-\u200D\uFEFF]/g, '').replace(/\s+/gu, ' ').trim();
+
+  // WB can draw the two labels using plain nested elements with no buy-box or button semantics.
+  function wbStockPair(doc, current, details) {
+    const body = doc.body;
+    if (!body) return false;
+    const text = wbText(body.innerText);
+    const hasSku = /^\d+$/.test(current.article) &&
+      new RegExp('(?:^|[^а-яё])артикул\\s*[:№]?\\s*' + current.article + '(?!\\d)', 'iu').test(text);
+    const hasStock = /нет в наличии/iu.test(text);
+    const hasFavorite = /в избранное|в избранном/iu.test(text);
+    if (details) Object.assign(details, {articleShown: hasSku, stockTextShown: hasStock, favoriteTextShown: hasFavorite, paired: false});
+    if (!hasSku || !hasStock || !hasFavorite) return false;
+
+    const walker = doc.createTreeWalker(body, 4);
+    const stocks = new Set(), favorites = new Set();
+    let chunk;
+    while ((chunk = walker.nextNode())) {
+      if (!/наличии|избранно/iu.test(chunk.nodeValue)) continue;
+      for (let node = chunk.parentElement; node && node !== body; node = node.parentElement) {
+        if (node.matches('head,script,style,template,noscript')) break;
+        if ((node.textContent || '').trim().length > 100) break;
+        const value = wbText(node.innerText);
+        const isStock = /^нет в наличии$/iu.test(value);
+        if (!isStock && !/^в избранно[ем]$/iu.test(value)) continue;
+        if (node.closest(wbStockSecondary + ',[hidden],[inert],[aria-hidden="true"],nav') || !rendered(node)) break;
+        (isStock ? stocks : favorites).add(node);
+        break;
+      }
+    }
+    for (const stock of stocks) {
+      for (let group = stock.parentElement; group; group = group.parentElement) {
+        if (group.matches('html,body,main,[role="main"]') ||
+            group.closest('[itemprop="description"], [class*="description" i]') ||
+            group.querySelector('h1,a[href*="/catalog/"]') || wbText(group.innerText).length > 220) break;
+        for (const favorite of favorites) {
+          if (!group.contains(favorite) || !(stock.compareDocumentPosition(favorite) & 4)) continue;
+          const statusRect = stock.getBoundingClientRect(), actionRect = favorite.getBoundingClientRect();
+          const gap = actionRect.top - statusRect.bottom;
+          if (gap < -2 || gap > Math.max(80, 3 * statusRect.height)) continue;
+          if (details) details.paired = true;
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+  function wbSoldOutPanel(doc, current) {
     const actions = 'button, [role="button"], a';
     const unavailable = /^(?:нет в наличии|(?:этого )?товара (?:временно )?нет в наличии|(?:этот )?товар закончился|товар временно отсутствует)$/iu;
     const stockAction = /^(?:в избранное|в избранном|добавить в избранное|сообщить о поступлении|уведомить о поступлении)$/iu;
     const purchaseText = /^(?:в корзину|добавить в корзину|купить(?: сейчас| в один клик)?)$/iu;
     const buyBox = '.product-page__order, .order-block, [class*="orderBlock" i], [class*="buyBlock" i], [data-testid="buy-box"]';
-    const secondary = WB_SECONDARY + ', [class*="size-selector" i], [class*="sizeSelector" i], [role="option"], [role="listbox"], [class*="otherSeller" i]';
-    const normalize = value => (value || '').replace(/[\u200B-\u200D\uFEFF]/g, '').replace(/\s+/gu, ' ').trim();
+    const secondary = wbStockSecondary;
+    const normalize = wbText;
     const matchesText = (node, pattern) => {
       const aria = node.getAttribute('aria-label');
       return (pattern.test(normalize(node.textContent)) || pattern.test(normalize(aria))) &&
@@ -248,7 +296,7 @@
             [...panel.querySelectorAll(labels)].some(label)) return !canBuy();
       }
     }
-    return false;
+    return wbStockPair(doc, current) && !canBuy() && wbPriceValues(doc).size === 0;
   }
   function soldOut(doc, current) {
     const controls = 'a, [role="link"], button, [role="button"]';
@@ -268,7 +316,7 @@
       }
     } else if (isLabel(doc.querySelector('h1'))) {
       return {kind: 'sold_out', availability: 'out_of_stock', evidence: 'product_sold_out_heading'};
-    } else if (current.market === 'wb' && wbSoldOutPanel(doc)) {
+    } else if (current.market === 'wb' && wbSoldOutPanel(doc, current)) {
       return {kind: 'sold_out', availability: 'out_of_stock', evidence: 'wb_sold_out_purchase_panel'};
     }
     return null;
@@ -315,7 +363,9 @@
       ? cardPrices.length > 1 ? 'ambiguous_card_price' : 'card_price_missing'
       : !titleFound ? 'title_missing' : 'card_price_missing';
     const selector = current.market === 'wb' ? WB_CARD : '[data-widget="webPrice"]';
-    return {report_version: 1, market: current.market, article: current.article, variant: current.variant,
+    const stock = {};
+    if (current.market === 'wb') wbStockPair(doc, current, stock);
+    return {...(current.market === 'wb' ? {wbStock: stock} : {}), report_version: 1, market: current.market, article: current.article, variant: current.variant,
       price_kind: current.market === 'wb' ? 'wb_wallet' : 'ozon_card',
       walletNodes: current.market === 'wb' ? walletNodes(doc).slice(0, 20).map(node => ({
         tag: node.tagName, className: String(node.className).slice(0, 300), prices: amounts(node.innerText || ''),
