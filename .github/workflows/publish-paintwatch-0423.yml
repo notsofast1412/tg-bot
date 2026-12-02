@@ -1,0 +1,24 @@
+name: Publish PaintWatch 0.4.23 Windows test archive
+on:
+  push:
+    branches: [delivery/paintwatch-0.4.23-windows]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download the verified build and attach it to its prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          file=PaintWatch-0.4.23-Windows-x64.zip
+          gh api "repos/$GH_REPO/actions/artifacts/15617265582/zip" > "$file"
+          echo "38f9b261cc31f22be280fe6b8387f16f0034f94b366506ee02654e0cdfec6dec  $file" | sha256sum -c -
+          gh release create paintwatch-0.4.23-test "$file" \
+            --target 158097f8729694ccd83b61613560b1ff6be56171 \
+            --prerelease --latest=false --title 'PaintWatch 0.4.23 для Windows x64 — тестовая сборка' \
+            --notes 'Лимит параллелизма учитывает выполняемые проверки во всех подключённых браузерах. Забытые вкладки закрываются отдельно. Автоочистка раз в 10 минут оставляет служебную вкладку и затрагивает личные вкладки рабочего профиля. Обновите приложение и загруженное в браузер расширение.'
