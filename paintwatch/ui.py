@@ -403,7 +403,7 @@ class Window:
             ttk.Button(bar, text=label, command=action).pack(side="left", padx=(0, 8))
         ttk.Label(
             self.settings_tab,
-            text="Для Chrome и Edge загрузите папку extension, для Zephium — extension-Zephium.\nВ его окне вставьте код подключения. Держите выбранный браузер и PaintWatch открытыми.\nПустое поле токена сохраняет прежний токен. В Windows токен защищён DPAPI.\nСон и выключение останавливают мониторинг. CAPTCHA проходится вручную в обычном браузере.",
+            text="Для Chrome и Edge загрузите папку extension, для Zephium — extension-Zephium.\nВ его окне вставьте код подключения. Держите выбранный браузер и PaintWatch открытыми.\nАвтоочистка расширения раз в 10 минут оставляет одну служебную вкладку. Лимит задаёт число одновременных проверок.\nПустое поле токена сохраняет прежний токен. В Windows токен защищён DPAPI.\nСон и выключение останавливают мониторинг. CAPTCHA проходится вручную в обычном браузере.",
             wraplength=1060,
             style="Muted.TLabel",
         ).pack(anchor="w", pady=16)

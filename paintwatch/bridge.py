@@ -23,6 +23,10 @@ MONITOR_BROWSERS = {
 }
 
 
+class BridgeHTTPServer(ThreadingHTTPServer):
+    request_queue_size = 64
+
+
 class BrowserBridge:
     def __init__(self, store, key, port=18765):
         self.store, self.key, self.port = store, key, port
@@ -127,6 +131,7 @@ class BrowserBridge:
             "zephium_desktop_tabs": True,
             "zephium_native_finish": True,
             "zephium_tab_limit": True,
+            "zephium_sweep_ack": True,
             "zephium_outstanding": outstanding,
             **({"zephium_markers": retained} if retained is not None else {}),
             "monitoring": monitoring or manual > 0,
@@ -216,11 +221,6 @@ class BrowserBridge:
                     self.sweep["running"] or self.sweep["until"] > time.monotonic()
                 ):
                     return None
-                if (
-                    db.execute("SELECT COUNT(*) FROM zephium_tabs").fetchone()[0]
-                    >= capacity
-                ):
-                    return None
             p = db.execute(
                 "SELECT * FROM products WHERE enabled=1 AND ((? AND next_check<=?) OR id IN (SELECT product_id FROM manual_checks)) "
                 "AND id NOT IN (SELECT product_id FROM check_jobs) "
@@ -277,7 +277,7 @@ class BrowserBridge:
                 open_normal_browser(job["staging_url"], "zephium")
             return job
 
-    def zephium_cleanup(self, client, token=None):
+    def zephium_cleanup(self, client, token=None, phase=None):
         if not isinstance(client, str) or not re.fullmatch(
             r"[a-zA-Z0-9_-]{1,80}", client
         ):
@@ -315,14 +315,32 @@ class BrowserBridge:
                 or state["client"] != client
             ):
                 raise RuntimeError("Запрос очистки устарел. Повторите очистку")
+            if phase == "confirm":
+                if not state.get("awaiting_confirmation"):
+                    raise RuntimeError("Закрытие вкладок ещё не подтверждено")
+                db.execute("DELETE FROM zephium_tabs WHERE client=?", (client,))
+                self.sweep = None
+                return {"ok": True}
+            if state.get("awaiting_confirmation"):
+                raise RuntimeError("Ожидаем подтверждения закрытия от браузера")
             state.update(running=True, until=now + 130)
         try:
             count, markers = close_zephium_siblings(token)
             self.release_closed_tabs(markers)
-            return {"closed": count}
-        finally:
+        except Exception:
             with self.lock:
                 self.sweep = None
+            raise
+        with self.lock:
+            if phase == "close":
+                state.update(
+                    running=False,
+                    awaiting_confirmation=True,
+                    until=time.monotonic() + 20,
+                )
+            else:
+                self.sweep = None
+        return {"closed": count}
 
     def release_closed_tabs(self, markers):
         if markers:
@@ -640,7 +658,9 @@ class BrowserBridge:
                         self.reply(
                             200,
                             bridge.zephium_cleanup(
-                                payload.get("client"), payload.get("token")
+                                payload.get("client"),
+                                payload.get("token"),
+                                payload.get("phase"),
                             ),
                         )
                     elif self.path == "/v1/result":
@@ -654,7 +674,7 @@ class BrowserBridge:
                     self.reply(409, {"error": "Задание или данные не приняты"})
 
         try:
-            self.server = ThreadingHTTPServer(("127.0.0.1", self.port), Handler)
+            self.server = BridgeHTTPServer(("127.0.0.1", self.port), Handler)
         except OSError:
             raise RuntimeError(
                 "Не удалось открыть локальное подключение расширения: порт 18765 занят"

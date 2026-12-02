@@ -8,7 +8,7 @@ autoCleanup.onchange = async () => {
   try {
     await chrome.storage.local.set({autoCleanup: autoCleanup.checked});
     await chrome.storage.local.remove('cleanupNextAt');
-    status.textContent = autoCleanup.checked ? 'Автоочистка включена: следующий запуск через 30 минут' : 'Автоочистка выключена';
+    status.textContent = autoCleanup.checked ? 'Автоочистка включена: следующий запуск через 10 минут' : 'Автоочистка выключена';
     await chrome.runtime.sendMessage({type: 'paintwatch.tick'});
   } catch { status.textContent = 'Не удалось сохранить настройку автоочистки'; }
 };

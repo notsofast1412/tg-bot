@@ -70,7 +70,7 @@ function environment({browserId, userAgent = '', browserSelected = true,  deskto
   vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'background.js'), 'utf8'), context);
   // Exercise the scheduler explicitly; never leave real polling timers behind in tests.
   vm.runInContext('schedule = () => {}', context);
-  const settle = async () => { await vm.runInContext('Promise.all([...active.values()])', context); };
+  const settle = async () => { await vm.runInContext('Promise.all([...active.values(), maintenance])', context); await flush(); };
   return {context, calls, created, changed, closed, local, session, pending, ruleUpdates, rules, settle, tabs, message: (message, sender = {}) => new Promise(reply => onMessage(message, sender, reply))};
 }
 test('background sends a leased result before images finish loading', async () => {
@@ -312,13 +312,13 @@ test('no next-job requests are sent when the desktop reports no eligible work', 
   assert.equal(e.created.length, 0);
 });
 
-const CLEANUP_INTERVAL = 30 * 60 * 1000;
+const CLEANUP_INTERVAL = 10 * 60 * 1000;
 const keeperUrl = 'chrome-extension://paintwatch/idle.html';
 function extraTabs(e) {
   e.tabs.set(100, {id: 100, windowId: 1, url: 'https://example.com/', pinned: true});
   e.tabs.set(101, {id: 101, windowId: 2}); // No permission to read this tab's URL is needed.
 }
-test('after thirty minutes all profile tabs close except one idle tab and the timer repeats', async () => {
+test('after ten minutes all profile tabs close except one idle tab and the timer repeats', async () => {
   const clock = new FakeClock(), e = environment({clock, count: 0, monitoring: false});
   extraTabs(e);
   await e.context.tick();
@@ -630,4 +630,43 @@ test('orphan recovery targets only the exact legacy extension URL and valid nonc
   };
   await e.context.cleanupTabs([]);
   assert.deepEqual([...e.tabs.values()].map(t=>t.url),[donePrefix+marker,...urls.slice(1)]);
+});
+
+test('25 check slots can start while five idle tabs and old native receipts remain', async () => {
+  const stages = Array.from({length:25}, (_, i) =>
+    stagePrefix + (Math.floor(Date.now()/1000) + 60) + '-' + i.toString(16).padStart(32,'0'));
+  const e = environment({browserId:zephiumId, count:25, hold:true, parallelism:25, desktopStages:stages});
+  for (const [i,url] of stages.entries()) e.tabs.set(i+20,{id:i+20,url});
+  e.context.chrome.scripting = {executeScript:async ({target,args:[,to]}) =>
+    e.context.chrome.tabs.update(target.tabId,{url:to})};
+  for (let n = 0; n < 5; n++) e.tabs.set(n, {id: n, url: 'https://example.org/'});
+  const fetch = e.context.fetch;
+  let finishCleanup;
+  e.context.fetch = async (url, options) => {
+    if (url.endsWith('/close-tabs')) return new Promise(resolve => {
+      finishCleanup = () => resolve({ok:true, json:async () => ({closed:[]})});
+    });
+    const response = await fetch(url, options);
+    if (!url.endsWith('/status')) return response;
+    const status = await response.json();
+    return {ok:true, json:async () => ({...status, active:0, ready:40, zephium_outstanding:25,
+      zephium_markers:[desktopMarker('c')]})};
+  };
+  await e.context.tick();
+  await flush();
+  assert.equal(new Set(e.calls.filter(c => c.url.endsWith('/next')).map(c => c.body.slot)).size, 25);
+  assert.equal(e.tabs.size, 30);
+  assert.equal(e.pending.length, 25);
+  await e.context.tick();
+  assert.equal(e.calls.filter(c => c.url.endsWith('/next')).length, 25);
+  for (const resolve of e.pending) resolve();
+  finishCleanup();
+  await e.settle();
+});
+
+test('upgrade shortens a saved half-hour deadline', async () => {
+  const clock = new FakeClock();
+  const e = environment({clock, count:0, local:{cleanupNextAt:clock.now + 25 * 60000}});
+  await e.context.tick();
+  assert.equal(e.local.cleanupNextAt, clock.now + 10 * 60000);
 });

@@ -132,48 +132,47 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(self.store.product(first["id"])["price"], 268300)
         self.assertEqual(Store(self.temp.name).setting("monitor_browser"), "zephium")
 
-    def test_finished_result_cannot_release_slot_without_native_confirmation(self):
-        self.store.configure({"monitor_browser": "zephium"})
-        req = {
-            "protocol": 2,
-            "client": "recycler",
-            "slot": 0,
-            "desktop_tab": True,
-            "native_finish": True,
-        }
-        self.store.configure({"parallelism": 1})
+    def test_25_active_jobs_ignore_old_tabs_and_limit_all_clients_together(self):
+        self.store.configure({"parallelism": 25})
+        self.store.add([parse_ref(str(i), "wb") for i in range(1, 31)], "", "#arton")
+        with self.store.db() as db:
+            db.executemany(
+                "INSERT INTO zephium_tabs VALUES(?,?)",
+                [(f"old-{i}", "native") for i in range(25)],
+            )
         with patch("paintwatch.bridge.open_normal_browser") as launch:
-            initial = self.call("/v1/next", req, browser="zephium")[1]["job"]
-            marker = initial["staging_url"].split("#")[1]
-            self.call("/v1/result", {**initial, "error": "fixture"}, browser="zephium")
-            self.store.request_single_check(initial["id"])
-            self.assertEqual(launch.call_count, 1)
-            launch.reset_mock()
-            for i in range(80):
-                self.assertIsNone(
-                    self.call(
-                        "/v1/next", {**req, "client": f"other{i}"}, browser="zephium"
-                    )[1]["job"]
-                )
-            self.call(
-                "/v1/tab-closed",
-                {"client": "other", "marker": marker},
-                browser="zephium",
+            jobs = [
+                self.bridge.job("native", slot, "zephium", desktop_tab=True)
+                for slot in range(25)
+            ]
+            self.assertEqual(len({job["id"] for job in jobs}), 25)
+            self.assertEqual(launch.call_count, 25)
+            self.assertIsNone(self.bridge.job("other", 0, "chrome"))
+            self.assertEqual(self.bridge.status()["active"], 25)
+            self.bridge.result({**jobs[0], "error": "fixture"})
+            self.assertIsNotNone(self.bridge.job("native", 0, "zephium", True))
+            self.assertEqual(self.bridge.status()["active"], 25)
+
+    def test_full_sweep_reconciles_only_its_client_after_both_confirmations(self):
+        with self.store.db() as db:
+            db.executemany(
+                "INSERT INTO zephium_tabs VALUES(?,?)", [("old", "a"), ("keep", "b")]
             )
-            self.assertEqual(
-                BrowserBridge(Store(self.temp.name), "key").status()[
-                    "zephium_outstanding"
-                ],
-                1,
-            )
-            launch.assert_not_called()
-            with patch.object(
-                self.bridge.finished_tabs, "close_rows", return_value=[marker]
-            ):
-                self.call("/v1/close-tabs", {"markers": [marker]}, browser="zephium")
-            result = self.call("/v1/next", req, browser="zephium")[1]["job"]
-            self.assertIsNotNone(result)
-            launch.assert_called_once()
+        with (
+            patch("paintwatch.bridge.open_normal_browser"),
+            patch("paintwatch.bridge.close_zephium_siblings", return_value=(5, [])),
+        ):
+            token = self.bridge.zephium_cleanup("a")["token"]
+            with self.assertRaises(RuntimeError):
+                self.bridge.zephium_cleanup("a", token, "confirm")
+            self.bridge.zephium_cleanup("a", token, "close")
+            self.assertEqual(self.bridge.status()["zephium_outstanding"], 2)
+            self.assertIsNone(self.bridge.job("a", 0, "zephium", True))
+            with self.assertRaises(RuntimeError):
+                self.bridge.zephium_cleanup("b", token, "confirm")
+            self.bridge.zephium_cleanup("a", token, "confirm")
+            self.assertEqual(self.bridge.status("zephium")["zephium_markers"], ["keep"])
+            self.assertIsNotNone(self.bridge.job("a", 0, "zephium", True))
 
     def test_targeted_close_releases_only_native_receipts(self):
         m1, m2 = ("1700000000-" + c * 32 for c in "ab")

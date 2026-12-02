@@ -3,10 +3,11 @@ const BASE = 'http://127.0.0.1:18765';
 // The Windows Zephium package has a stable key; Chrome and Edge use the unkeyed folder.
 const monitorBrowser = chrome.runtime.id === 'ncfenelmdhpeekoobppeemhmlhgaopck' ? 'zephium'
   : /Edg\//.test(globalThis.navigator?.userAgent || '') ? 'msedge' : 'chrome';
-const CLEANUP_INTERVAL = 30 * 60 * 1000;
+const CLEANUP_INTERVAL = 10 * 60 * 1000;
 const active = new Map();
 const liveTabs = new Map();
-let cleaning = false, cleanupEpoch = 0;
+let cleaning = false, cleanupEpoch = 0, maintenance;
+const finishing = new Set();
 let cleanedLegacy = false;
 let cleanedRules = false;
 let displayedStatus;
@@ -175,7 +176,7 @@ async function closeOwned(owned, key, force = false) {
 let lastMissingMarkers = '', retryNativeAt = 0;
 async function cleanupTabs(retained) {
   const saved = await chrome.storage.session.get(null);
-  const live = new Set([...liveTabs.values()].map(tab => tab.id));
+  const live = new Set([...finishing, ...[...liveTabs.values()].map(tab => tab.id)]);
   const orphans = Object.entries(saved).filter(([key, owned]) =>
     /^(?:check_tab_\d+|tab_(?:wb|ozon)_\d+)$/.test(key) && !live.has(owned.id));
   const pendingClose = [];
@@ -234,8 +235,8 @@ async function cleanupTabs(retained) {
   }
   if (!cleanedRules && chrome.declarativeNetRequest) {
     try {
-      const liveRules = new Set([...liveTabs.values()].map(tab => tab.mediaRule));
       const rules = await bounded(chrome.declarativeNetRequest.getSessionRules(), 1500);
+      const liveRules = new Set([...liveTabs.values()].map(tab => tab.id % 2147483646 + 1));
       const stale = rules.filter(rule => !liveRules.has(rule.id)).map(rule => rule.id);
       if (stale.length) await bounded(chrome.declarativeNetRequest.updateSessionRules({removeRuleIds: stale}), 1500);
       cleanedRules = true;
@@ -250,7 +251,7 @@ async function cleanupBrowser(config) {
       if (config.cleanupNextAt !== undefined) await chrome.storage.local.remove('cleanupNextAt');
       return false;
     }
-    if (!Number.isFinite(config.cleanupNextAt)) {
+    if (!Number.isFinite(config.cleanupNextAt) || config.cleanupNextAt > Date.now() + CLEANUP_INTERVAL) {
       await chrome.storage.local.set({cleanupNextAt: Date.now() + CLEANUP_INTERVAL});
       return false;
     }
@@ -263,7 +264,7 @@ async function cleanupBrowser(config) {
     if (latest.autoCleanup === false && !latest.cleanupRequested) return true;
     // Persisted leases can outlive a restarted extension. Wait without taking new jobs.
     const status = await api('/v1/status');
-    if (status.browser_selected === false || active.size || status.active > 0) return true;
+    if (status.browser_selected === false || active.size || finishing.size || maintenance || status.active > 0) return true;
     cleanupEpoch++;
     if (monitorBrowser === 'zephium') {
       if (!status.zephium_tab_limit) throw new Error('Обновите PaintWatch до 0.4.18');
@@ -279,8 +280,19 @@ async function cleanupBrowser(config) {
         if (!found) await pause(150);
       }
       if (!found) throw new Error('Служебная вкладка не появилась в этом профиле Zephium');
-      const {closed} = await api('/v1/sweep', {client, token}, 120000);
+      const {closed} = await api('/v1/sweep', {client, token, phase: 'close'}, 120000);
       if (!Number.isSafeInteger(closed) || closed < 0) throw new Error('Закрытие не подтверждено');
+      if (status.zephium_sweep_ack) {
+        let onlyKeeper = false;
+        for (let i = 0; i < 15; i++) {
+          const tabs = await bounded(chrome.tabs.query({}), 1500);
+          onlyKeeper = tabs.length === 1 && tabs[0].url === url && !tabs[0].pendingUrl;
+          if (onlyKeeper) break;
+          await pause(200);
+        }
+        if (!onlyKeeper) throw new Error('В профиле остались вкладки. Оставьте боковую панель проверочного окна открытой');
+        await api('/v1/sweep', {client, token, phase: 'confirm'});
+      }
       const message = `Очистка Zephium завершена. Закрыто вкладок: ${closed}`;
       await chrome.storage.local.set({cleanupRequested: false, cleanupNextAt: Date.now() + CLEANUP_INTERVAL,
         lastCleanup: Date.now(), lastCleanupClosed: closed, lastCleanupMessage: message});
@@ -410,8 +422,9 @@ async function runSlot(slot, client) {
   } finally {
     const owned = liveTabs.get(slot);
     if (owned) {
-      await closeOwned(owned, owned.key);
       liveTabs.delete(slot);
+      finishing.add(owned.id);
+      closeOwned(owned, owned.key).catch(() => {}).finally(() => finishing.delete(owned.id));
     }
   }
 }
@@ -434,18 +447,18 @@ async function tick() {
     const client = config.client || crypto.randomUUID();
     if (!config.client) await chrome.storage.local.set({client});
     if (await cleanupBrowser(config)) return;
-    const pendingClose = await cleanupTabs(status.zephium_markers);
+    // Sidebar cleanup can be slow or temporarily unavailable. It does not own check slots.
+    if (!maintenance) {
+      maintenance = cleanupTabs(status.zephium_markers)
+        .catch(error => showStatus('Закрытие старых вкладок отложено: ' + error.message))
+        .finally(() => { maintenance = null; });
+    }
     if (status.protocol !== 2 || status.wb_price_kind !== 'wb_wallet' || status.availability_status !== true) throw new Error('Обновите приложение PaintWatch до версии 0.4.5');
     if (!status.monitoring) { await showStatus('Связь есть. Включите мониторинг в PaintWatch'); return; }
     const capacity = Math.min(32, status.parallelism);
-    // Count unclosed, persisted tabs against capacity so failed closes cannot fill the VM.
-    let remaining = Math.min(status.ready ?? capacity, capacity - (status.active ?? 0));
-    let fresh = Math.max(0, capacity - Math.max(active.size + pendingClose.length, monitorBrowser === 'zephium' ? status.zephium_outstanding || 0 : 0));
-    if (monitorBrowser === 'zephium' && !fresh && !active.size) await showStatus('Достигнут лимит вкладок Zephium. Проверьте вкладки и подтверждение их закрытия в настройках PaintWatch');
-    if (pendingClose.length) await showStatus(`Zephium: ожидают закрытия ${pendingClose.length} проверочных вкладок. Оставьте боковую панель Zephium открытой`);
-    for (let slot = 0; slot < capacity && remaining > 0 && fresh > 0; slot++) {
+    let remaining = Math.min(status.ready ?? capacity, capacity - (status.active ?? 0), capacity - active.size);
+    for (let slot = 0; slot < capacity && remaining > 0; slot++) {
       if (active.has(slot)) continue;
-      fresh--;
       remaining--;
       const task = runSlot(slot, client);
       active.set(slot, task);
