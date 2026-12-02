@@ -214,33 +214,38 @@
   }
   function wbSoldOutPanel(doc) {
     const actions = 'button, [role="button"], a';
-    const unavailable = /^(?:нет в наличии|товара нет в наличии|товар закончился)$/iu;
-    const favoriteText = /^(?:в избранное|в избранном|добавить в избранное)$/iu;
+    const unavailable = /^(?:нет в наличии|(?:этого )?товара (?:временно )?нет в наличии|(?:этот )?товар закончился|товар временно отсутствует)$/iu;
+    const stockAction = /^(?:в избранное|в избранном|добавить в избранное|сообщить о поступлении|уведомить о поступлении)$/iu;
     const purchaseText = /^(?:в корзину|добавить в корзину|купить(?: сейчас| в один клик)?)$/iu;
     const buyBox = '.product-page__order, .order-block, [class*="orderBlock" i], [class*="buyBlock" i], [data-testid="buy-box"]';
-    const normalize = value => (value || '').replace(/\s+/gu, ' ').trim();
+    const secondary = WB_SECONDARY + ', [class*="size-selector" i], [class*="sizeSelector" i], [role="option"], [role="listbox"], [class*="otherSeller" i]';
+    const normalize = value => (value || '').replace(/[\u200B-\u200D\uFEFF]/g, '').replace(/\s+/gu, ' ').trim();
     const matchesText = (node, pattern) => {
       const aria = node.getAttribute('aria-label');
       return (pattern.test(normalize(node.textContent)) || pattern.test(normalize(aria))) &&
         (pattern.test(normalize(node.innerText)) || pattern.test(normalize(aria))) &&
         !node.closest('[hidden], [aria-hidden="true"]') && rendered(node);
     };
+    const label = node => node && !node.closest(secondary + ',a') && !node.querySelector(actions) &&
+      (!node.closest('button,[role="button"]') || node.matches('button:disabled,[role="button"][aria-disabled="true"]')) &&
+      matchesText(node, unavailable);
+    const labels = 'h1,h2,h3,h4,[role="heading"],p,span,b,strong,div,button,[role="button"]';
     const controls = [...doc.querySelectorAll(actions)];
+    const canBuy = () => controls.some(node => matchesText(node, purchaseText) && !node.closest(secondary) &&
+      !node.matches(':disabled,[aria-disabled="true"]'));
+    // The main order panel can lose its favorite CTA or render the stock label inside a disabled button.
+    for (const panel of doc.querySelectorAll(buyBox)) {
+      if (!panel.closest(secondary) && [...panel.querySelectorAll(labels)].some(label)) return !canBuy();
+    }
     for (const favorite of controls) {
-      if (!matchesText(favorite, favoriteText) || favorite.closest(WB_SECONDARY)) continue;
-      // Keep the status and favorite action together, below the product title and variant list.
+      if (!matchesText(favorite, stockAction) || favorite.closest(secondary)) continue;
       for (let child = favorite; child.parentElement; child = child.parentElement) {
         const panel = child.parentElement;
         if (panel.matches('body, main, [role="main"], html') || panel.querySelector('a[href*="/catalog/"]') ||
             [...panel.querySelectorAll('h1')].some(node => !matchesText(node, unavailable))) break;
-        const label = node => node && !node.closest(WB_SECONDARY + ',button,[role="button"],a') &&
-          !node.querySelector(actions) && matchesText(node, unavailable);
-        const besideAction = label(child.previousElementSibling);
-        if (!besideAction && !(panel.matches(buyBox) || panel.querySelector('a[href*="/seller/"]'))) continue;
-        if (!besideAction && ![...panel.querySelectorAll('h1,h2,h3,h4,[role="heading"],p,span,b,strong,div')].some(label)) continue;
-        // A purchasable main offer makes an isolated stock notice ambiguous.
-        return !controls.some(node => matchesText(node, purchaseText) && !node.closest(WB_SECONDARY) &&
-          !node.matches(':disabled,[aria-disabled="true"]'));
+        if (label(child.previousElementSibling)) return !canBuy();
+        if ((panel.matches('aside') || panel.querySelector('a[href*="/seller/"]')) &&
+            [...panel.querySelectorAll(labels)].some(label)) return !canBuy();
       }
     }
     return false;
