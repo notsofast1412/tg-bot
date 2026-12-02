@@ -153,6 +153,24 @@ class BridgeTests(unittest.TestCase):
             self.assertIsNotNone(self.bridge.job("native", 0, "zephium", True))
             self.assertEqual(self.bridge.status()["active"], 25)
 
+    def test_live_limit_change_with_23_leftover_tabs(self):
+        self.store.configure({"monitor_browser": "zephium", "parallelism": 23})
+        self.store.add([parse_ref(str(i), "wb") for i in range(1, 35)], "", "#arton")
+        with self.store.db() as db:
+            db.executemany(
+                "INSERT INTO zephium_tabs VALUES(?,?)",
+                [(f"old-{i}", "native") for i in range(23)],
+            )
+        with patch("paintwatch.bridge.open_normal_browser") as launch:
+            for slot in range(23):
+                self.assertIsNotNone(self.bridge.job("native", slot, "zephium", True))
+            self.assertIsNone(self.bridge.job("native", 23, "zephium", True))
+            self.store.configure({"parallelism": 32})
+            for slot in range(23, 32):
+                self.assertIsNotNone(self.bridge.job("native", slot, "zephium", True))
+            self.assertEqual(self.bridge.status()["active"], 32)
+            self.assertEqual(launch.call_count, 32)
+
     def test_full_sweep_reconciles_only_its_client_after_both_confirmations(self):
         with self.store.db() as db:
             db.executemany(

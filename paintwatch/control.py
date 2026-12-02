@@ -185,6 +185,7 @@ class TelegramControl:
                 f"Мониторинг: {'включён' if self.store.setting('monitoring', '0') == '1' else 'остановлен'}\n"
                 f"Товаров: {len(products)}, включено: {sum(p['enabled'] for p in products)}\n"
                 f"Проверяется: {status['active']}, ожидают: {status['due']}\n"
+                f"Готовы к выдаче сейчас: {status.get('ready', 0)}\n"
                 f"Разовый обход: осталось {status.get('manual', 0)}\n"
                 f"Интервал: {self.store.interval()} с (0 = непрерывно)\n"
                 f"Параллельно: {self.store.parallelism()}, лимит: {self.store.check_timeout()} с\n"

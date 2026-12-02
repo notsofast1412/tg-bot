@@ -244,6 +244,13 @@ async function cleanupTabs(retained) {
   }
   return pendingClose;
 }
+// Only use this after Windows has independently confirmed a single keeper row.
+// WebView2 can still expose the extension host and an empty WebView in tabs.query().
+function zephiumSweepConfirmed(tabs, keeperUrl) {
+  const host = chrome.runtime.getURL('zephium-windows-host/host.html');
+  const pages = tabs.filter(tab => tab.pendingUrl || (tab.url !== host && tab.url !== 'about:blank'));
+  return pages.length === 1 && pages[0].url === keeperUrl && !pages[0].pendingUrl;
+}
 async function cleanupBrowser(config) {
   if (cleaning) return true;
   if (!config.cleanupRequested) {
@@ -286,7 +293,7 @@ async function cleanupBrowser(config) {
         let onlyKeeper = false;
         for (let i = 0; i < 15; i++) {
           const tabs = await bounded(chrome.tabs.query({}), 1500);
-          onlyKeeper = tabs.length === 1 && tabs[0].url === url && !tabs[0].pendingUrl;
+          onlyKeeper = zephiumSweepConfirmed(tabs, url);
           if (onlyKeeper) break;
           await pause(200);
         }

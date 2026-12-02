@@ -670,3 +670,15 @@ test('upgrade shortens a saved half-hour deadline', async () => {
   await e.context.tick();
   assert.equal(e.local.cleanupNextAt, clock.now + 10 * 60000);
 });
+
+test('Zephium sweep verifies the keeper despite internal WebViews; real and pending pages prevent confirmation', () => {
+  const e = environment({browserId:zephiumId});
+  const keeper = 'http://127.0.0.1:18765/zephium-keeper/' + 'a'.repeat(32);
+  const host = e.context.chrome.runtime.getURL('zephium-windows-host/host.html');
+  const tabs = [{url:host},{url:keeper},{url:'about:blank'}];
+  assert.ok(e.context.zephiumSweepConfirmed(tabs, keeper));
+  for (const extra of [{}, {url:host+'?'}, {url:'https://www.ozon.ru/'}, {url:'about:blank',pendingUrl:'https://example.com/'}]) {
+    assert.equal(e.context.zephiumSweepConfirmed([...tabs, extra], keeper), false);
+  }
+  assert.equal(e.context.zephiumSweepConfirmed([{url:host},{url:'about:blank'}], keeper), false);
+});
