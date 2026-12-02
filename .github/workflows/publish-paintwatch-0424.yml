@@ -1,0 +1,24 @@
+name: Publish PaintWatch 0.4.24 Windows test archive
+on:
+  push:
+    branches: [delivery/paintwatch-0.4.24-windows]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download the verified build and attach it to its prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          file=PaintWatch-0.4.24-Windows-x64.zip
+          gh api "repos/$GH_REPO/actions/artifacts/15621445140/zip" > "$file"
+          echo "cc2fdc03797639cbb8e9e6a3ca9c34cba49af72b76e929d369af132d467c802d  $file" | sha256sum -c -
+          gh release create paintwatch-0.4.24-test "$file" \
+            --target a9727664f202a1e412e77c80ceb88ad3f053fc23 \
+            --prerelease --latest=false --title 'PaintWatch 0.4.24 для Windows x64 — тестовая сборка' \
+            --notes 'Мониторинг через расширение Google Chrome. Очередь проверок работает как в 0.4.22, автоочистка раз в 30 минут. Сохранены цены с WB Кошельком и Ozon Картой и статус закончившихся товаров. Завершите PaintWatch через «Выход», распакуйте архив и загрузите папку extension в Chrome. При запуске под прежней учётной записью данные сохраняются.'
