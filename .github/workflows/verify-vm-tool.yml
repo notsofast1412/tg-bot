@@ -1,0 +1,54 @@
+name: Verify dedicated VM utility on Windows
+on:
+  push:
+    branches: [qa/vm-registry-report]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test packaged PowerShell utility
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Expand-Archive downloads/PaintWatch-Windows-VM.zip packed
+          $script = (Resolve-Path packed/VM.ps1).Path
+          function Get-CimInstance { throw 'Invalid query (deliberately disabled for measurement test)' }
+          function Get-WmiObject { throw 'WMI deliberately unavailable' }
+          & $script -Action Measure -Samples 2
+          $path = Join-Path $env:LOCALAPPDATA 'PaintWatch-VM'
+          $data = Get-Content (Get-ChildItem "$path/measure-*.json" | Select-Object -First 1).FullName -Raw | ConvertFrom-Json
+          if (!$data.Top_CPU.Count -or !$data.Top_RAM.Count -or $data.RAM_total_MiB -lt 100) {throw 'Incomplete measurement'}
+          if ($data.CPU_pct -lt 0 -or $data.CPU_pct -gt 100 -or $data.RAM_available_min_MiB -gt $data.RAM_total_MiB) {throw 'Bad metrics'}
+          $runKey='HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+          if (!(Test-Path $runKey)) { New-Item $runKey -Force | Out-Null }
+          try {
+            New-ItemProperty $runKey 'FixtureSample' -PropertyType String -Value 'fixture-private-command' | Out-Null
+            & $script -Action Registry
+            $txt = Get-Content (Get-ChildItem "$path/registry-*.txt" | Select-Object -First 1).FullName -Raw
+            if ($txt -notmatch 'FixtureSample' -or $txt -match 'fixture-private-command' -or $txt -notmatch 'BackgroundModeEnabled') {throw 'Incorrect registry inventory'}
+            if ((Get-ItemPropertyValue $runKey FixtureSample) -ne 'fixture-private-command') {throw 'Registry modified'}
+          } finally { Remove-ItemProperty $runKey FixtureSample }
+          & $script -Action Apply
+          $backup = Get-Content "$path/original-settings.json" -Raw
+          & $script -Action Apply
+          if ($backup -ne (Get-Content "$path/original-settings.json" -Raw)) {throw 'Backup overwritten'}
+          & $script -Action Restore
+          if (Test-Path "$path/original-settings.json") {throw 'Restore incomplete'}
+          $original = $backup | ConvertFrom-Json
+          $value = 0
+          if (![PaintWatchVM.Effects]::Get(0x1042,0,[ref]$value,0) -or $value -ne $original.Animation) {throw 'Animation restoration failed'}
+          & $script -Action ListApps
+          function Get-AppxPackage {foreach ($name in 'Microsoft.WindowsStore','Microsoft.XboxApp','Microsoft.YourPhone','Microsoft.ZuneMusic') {
+            [pscustomobject]@{Name=$name; Version='1.0'; IsFramework=($name -eq 'Microsoft.ZuneMusic'); NonRemovable=($name -eq 'Microsoft.YourPhone'); PackageFullName=$name}
+          }}
+          $global:removed = @()
+          function Remove-AppxPackage {param($Package) $global:removed += $Package}
+          function Read-Host { 'cancel' }
+          & $script -Action RemoveApps
+          if ($global:removed.Count) { throw 'Cancelled action removed packages' }
+          function Read-Host { -join ([char[]](1059,1044,1040,1051,1048,1058,1068)) }
+          & $script -Action RemoveApps
+          if ($global:removed.Count -ne 1 -or $global:removed[0] -ne 'Microsoft.XboxApp') {throw 'Package scope wrong'}
