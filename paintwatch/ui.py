@@ -7,7 +7,7 @@ from tkinter import filedialog, messagebox, ttk
 
 from . import __version__
 from .clipboard import ClipboardActions
-from .bridge import MONITOR_BROWSERS, BrowserBridge
+from .bridge import BrowserBridge
 from .domain import display_time, money, parse_batch, rub
 from .platform import SecretStore, autostart, extension_directory
 from .worker import Worker
@@ -284,11 +284,6 @@ class Window:
         self.interval = tk.StringVar(value=str(self.store.interval()))
         self.parallelism = tk.StringVar(value=str(self.store.parallelism()))
         self.check_timeout = tk.StringVar(value=str(self.store.check_timeout()))
-        self.monitor_browser = tk.StringVar(
-            value=MONITOR_BROWSERS.get(
-                self.store.setting("monitor_browser", "auto"), MONITOR_BROWSERS["auto"]
-            )
-        )
         self.dest = tk.StringVar(value=self.store.setting("wb_dest", "-1257786"))
         self.startup = tk.BooleanVar(value=self.store.setting("autostart", "0") == "1")
         form = ttk.Frame(self.settings_tab)
@@ -336,15 +331,7 @@ class Window:
         ttk.Label(form, text="Браузер мониторинга и ссылок").grid(
             row=5, column=0, sticky="w", pady=8
         )
-        picker = ttk.Combobox(
-            form,
-            textvariable=self.monitor_browser,
-            values=list(MONITOR_BROWSERS.values()),
-            state="readonly",
-            width=36,
-        )
-        picker.grid(row=5, column=1, sticky="w", padx=16)
-        picker.bind("<<ComboboxSelected>>", self.switch_monitor_browser)
+        ttk.Label(form, text="Google Chrome").grid(row=5, column=1, sticky="w", padx=16)
         ttk.Checkbutton(
             form, text="Запускать при входе в Windows", variable=self.startup
         ).grid(row=6, column=1, sticky="w", pady=12, padx=16)
@@ -365,12 +352,6 @@ class Window:
         ttk.Button(
             form, text="Открыть папку расширения", command=self.open_extension
         ).grid(row=8, column=1, sticky="w", padx=16, pady=6)
-        self.zephium_reset = ttk.Button(
-            form,
-            text="Подтвердить ручное закрытие вкладок",
-            command=self.confirm_zephium_closed,
-        )
-        self.zephium_reset.grid(row=8, column=2, sticky="w")
         self.extension_status = tk.StringVar(value="Расширение ещё не подключено")
         ttk.Label(
             self.settings_tab, textvariable=self.extension_status, style="Muted.TLabel"
@@ -403,7 +384,7 @@ class Window:
             ttk.Button(bar, text=label, command=action).pack(side="left", padx=(0, 8))
         ttk.Label(
             self.settings_tab,
-            text="Для Chrome и Edge загрузите папку extension, для Zephium — extension-Zephium.\nВ его окне вставьте код подключения. Держите выбранный браузер и PaintWatch открытыми.\nАвтоочистка расширения раз в 10 минут оставляет одну служебную вкладку. Лимит задаёт число одновременных проверок.\nПустое поле токена сохраняет прежний токен. В Windows токен защищён DPAPI.\nСон и выключение останавливают мониторинг. CAPTCHA проходится вручную в обычном браузере.",
+            text="В Google Chrome загрузите папку extension.\nВ его окне вставьте код подключения. Держите выбранный браузер и PaintWatch открытыми.\nАвтоочистка расширения раз в 30 минут оставляет одну служебную вкладку. Лимит задаёт число одновременных проверок.\nПустое поле токена сохраняет прежний токен. В Windows токен защищён DPAPI.\nСон и выключение останавливают мониторинг. CAPTCHA проходится вручную в обычном браузере.",
             wraplength=1060,
             style="Muted.TLabel",
         ).pack(anchor="w", pady=16)
@@ -504,18 +485,10 @@ class Window:
             self.parallelism.set(str(self.store.parallelism()))
             self.check_timeout.set(str(self.store.check_timeout()))
         self.extension_status.set(
-            f"{self.monitor_browser.get()} · подключено · активных: {load['active']} · готовы к проверке: {load['ready']}"
+            f"Google Chrome · подключено · активных: {load['active']} · готовы к проверке: {load['ready']}"
             if connected
-            else f"Ожидаем расширение · {self.monitor_browser.get()}"
+            else "Ожидаем расширение · Google Chrome"
         )
-        if load["zephium_outstanding"]:
-            self.extension_status.set(
-                self.extension_status.get()
-                + f" · ждут подтверждения закрытия: {load['zephium_outstanding']}"
-            )
-            self.zephium_reset.grid()
-        else:
-            self.zephium_reset.grid_remove()
         self.telegram_status.set(
             self.store.setting("telegram_control_error")
             or self.store.setting("telegram_menu_error")
@@ -598,19 +571,6 @@ class Window:
             self.store.delete(p["id"])
             self.refresh()
 
-    def switch_monitor_browser(self, event=None):
-        browser = next(
-            key
-            for key, label in MONITOR_BROWSERS.items()
-            if label == self.monitor_browser.get()
-        )
-        options = {"monitor_browser": browser, "collector": "extension"}
-        if browser != "auto":
-            options["browser"] = browser
-        self.store.configure(options)
-        self.status.set(f"Браузер мониторинга: {self.monitor_browser.get()}")
-        self.refresh()
-
     def check(self):
         product = self.selected()
         if not product:
@@ -620,7 +580,7 @@ class Window:
             self.status.set("Карточка на паузе или удалена")
             return
         self.status.set(
-            f"Запрошена проверка артикула {product['article']} · {self.monitor_browser.get()}"
+            f"Запрошена проверка артикула {product['article']} · Google Chrome"
         )
         self.refresh()
 
@@ -739,19 +699,6 @@ class Window:
         self.token.set("")
         self.token_status.set("Токен удалён")
 
-    def confirm_zephium_closed(self):
-        if not messagebox.askyesno(
-            "Вкладки Zephium",
-            "Вы закрыли все проверочные вкладки во всех окнах Zephium? Это разрешит PaintWatch открывать новые.",
-            parent=self.root,
-        ):
-            return
-        try:
-            self.bridge.confirm_closed_zephium_tabs()
-            self.refresh()
-        except ValueError as error:
-            messagebox.showerror("Zephium", str(error), parent=self.root)
-
     def copy_pairing(self):
         self.root.clipboard_clear()
         self.root.clipboard_append(self.bridge.key)
@@ -763,11 +710,6 @@ class Window:
         import os
 
         folder = extension_directory()
-        if (
-            self.store.setting("monitor_browser") == "zephium"
-            and (folder.parent / "extension-Zephium").is_dir()
-        ):
-            folder = folder.parent / "extension-Zephium"
         if sys.platform == "win32" and folder.is_dir():
             os.startfile(str(folder))
         else:

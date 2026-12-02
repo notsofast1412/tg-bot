@@ -66,7 +66,7 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(self.store.setting("interval"), "20")
         self.assertEqual(self.store.setting("monitoring", "0"), "0")
 
-    def test_monitor_browser_and_single_check_use_the_selected_product(self):
+    def test_single_check_uses_the_selected_product(self):
         self.store.add(
             [parse_ref("123", "wb"), parse_ref("456", "wb")], "Краска", "#arton"
         )
@@ -74,26 +74,11 @@ class WindowTests(unittest.TestCase):
         self.window.check()
         self.assertEqual(self.window.bridge.status()["manual"], 0)
 
-        def pickers(widget):
-            result = (
-                [widget]
-                if widget.winfo_class() == "TCombobox" and "Zephium" in widget["values"]
-                else []
-            )
-            return result + [
-                entry for child in widget.winfo_children() for entry in pickers(child)
-            ]
-
-        self.assertFalse(pickers(self.window.products_tab))
-        self.assertEqual(len(pickers(self.window.settings_tab)), 1)
-        self.window.monitor_browser.set("Zephium")
-        self.window.switch_monitor_browser()
-        self.assertEqual(self.store.setting("monitor_browser"), "zephium")
         pid = self.store.products()[0]["id"]
         self.window.tree.selection_set(str(pid))
         self.window.check()
         self.assertEqual(self.window.bridge.status()["manual"], 1)
-        self.assertEqual(self.window.bridge.job(browser="zephium")["id"], pid)
+        self.assertEqual(self.window.bridge.job()["id"], pid)
 
     def test_explicit_paste_and_russian_layout_replace_selection_once(self):
         from types import SimpleNamespace

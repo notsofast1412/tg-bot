@@ -8,7 +8,7 @@ autoCleanup.onchange = async () => {
   try {
     await chrome.storage.local.set({autoCleanup: autoCleanup.checked});
     await chrome.storage.local.remove('cleanupNextAt');
-    status.textContent = autoCleanup.checked ? 'Автоочистка включена: следующий запуск через 10 минут' : 'Автоочистка выключена';
+    status.textContent = autoCleanup.checked ? 'Автоочистка включена: следующий запуск через 30 минут' : 'Автоочистка выключена';
     await chrome.runtime.sendMessage({type: 'paintwatch.tick'});
   } catch { status.textContent = 'Не удалось сохранить настройку автоочистки'; }
 };
@@ -38,7 +38,6 @@ document.getElementById('cleanup').onclick = async () => {
 chrome.storage.onChanged.addListener(changes => { if (changes.lastCleanupMessage) cleanupResult.textContent = changes.lastCleanupMessage.newValue; if (changes.status) status.textContent = changes.status.newValue; });
 
 async function diagnoseActiveTab() {
-  // Zephium binds an active-tab query to the inspected WebView only inside the popup.
   const tabs = await chrome.tabs.query({active: true, currentWindow: true});
   if (tabs.length !== 1 || !Number.isInteger(tabs[0].id) || tabs[0].id < 0) {
     return {error: 'Браузер не определил вкладку. Откройте меню PaintWatch заново на странице товара'};

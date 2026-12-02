@@ -78,9 +78,6 @@ class Store:
                     client TEXT NOT NULL,slot INTEGER NOT NULL,payload TEXT NOT NULL,
                     UNIQUE(client,slot)
                 );
-                CREATE TABLE IF NOT EXISTS zephium_tabs(
-                    marker TEXT PRIMARY KEY, client TEXT NOT NULL
-                );
                 CREATE TABLE IF NOT EXISTS manual_checks(
                     product_id INTEGER PRIMARY KEY REFERENCES products(id) ON DELETE CASCADE,
                     request TEXT NOT NULL
@@ -105,6 +102,21 @@ class Store:
                 CREATE INDEX IF NOT EXISTS telegram_mention_pending ON telegram_mention_targets(bot,chat_id,state,user_id);
             """)
             db.execute("BEGIN IMMEDIATE")
+            # Release unfinished native-tab jobs once when upgrading the old database.
+            if db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='zephium_tabs'"
+            ).fetchone():
+                native_jobs = "SELECT product_id FROM check_jobs WHERE json_extract(payload,'$.staging_url') IS NOT NULL"
+                db.execute(
+                    f"UPDATE products SET status='Ожидает проверки',next_check=0 WHERE status='Проверяется' AND id IN ({native_jobs})"
+                )
+                db.execute(
+                    f"DELETE FROM check_jobs WHERE product_id IN ({native_jobs})"
+                )
+                db.execute("DROP TABLE zephium_tabs")
+                db.execute(
+                    "DELETE FROM settings WHERE key IN ('monitor_browser','browser','extension_seen') OR key GLOB 'extension_seen_*'"
+                )
             if "name_edited" not in {
                 r["name"] for r in db.execute("PRAGMA table_info(products)")
             }:
@@ -266,9 +278,7 @@ class Store:
             return True
 
     def monitor_last_seen(self):
-        browser = self.setting("monitor_browser", "auto")
-        key = "extension_seen" if browser == "auto" else f"extension_seen_{browser}"
-        return int(self.setting(key, "0"))
+        return int(self.setting("extension_seen", "0"))
 
     def manual_request(self, pid, *, connection=None):
         with self.session(connection) as db:

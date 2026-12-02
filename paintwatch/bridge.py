@@ -12,19 +12,6 @@ from urllib.parse import urlsplit
 
 from .domain import PriceError, Snapshot, parse_ref
 from .parsers import parse_ozon
-from .platform import ZephiumFinishedTabs, close_zephium_siblings, open_normal_browser
-
-
-MONITOR_BROWSERS = {
-    "auto": "Авто (любой подключённый)",
-    "chrome": "Google Chrome",
-    "zephium": "Zephium",
-    "msedge": "Microsoft Edge",
-}
-
-
-class BridgeHTTPServer(ThreadingHTTPServer):
-    request_queue_size = 64
 
 
 class BrowserBridge:
@@ -34,21 +21,16 @@ class BrowserBridge:
         self.thread = None
         self.lock = threading.Lock()
         self.seen_lock = threading.Lock()
-        self.last_seen = {}
+        self.last_seen = None
         self.started = time.time()
-        self.sweep = None
-        self.finished_tabs = ZephiumFinishedTabs()
         self.recent = deque(maxlen=4096)
 
-    def touch(self, browser="legacy"):
+    def touch(self):
         with self.seen_lock:
             now = time.monotonic()
-            if browser not in self.last_seen or now - self.last_seen[browser] >= 10:
-                seen = int(time.time())
-                self.store.configure(
-                    {"extension_seen": seen, f"extension_seen_{browser}": seen}
-                )
-                self.last_seen[browser] = now
+            if self.last_seen is None or now - self.last_seen >= 10:
+                self.store.configure({"extension_seen": int(time.time())})
+                self.last_seen = now
 
     def timing(self, job, successful):
         now = time.time()
@@ -56,34 +38,18 @@ class BrowserBridge:
         duration = max(0, now - created) if type(created) in (int, float) else None
         self.recent.append((now, successful, duration))
 
-    def status(self, browser=None):
+    def status(self):
         now = int(time.time())
         with self.store.db() as db:
             settings = self.store.settings(
                 {
                     "monitoring": "0",
-                    "monitor_browser": "auto",
                     "parallelism": "4",
                     "cooldown_ozon": "0",
                     "cooldown_wb": "0",
                 },
                 connection=db,
             )
-            selected = settings["monitor_browser"]
-            if browser is not None and selected not in ("auto", browser):
-                return {
-                    "ok": True,
-                    "protocol": 2,
-                    "wb_price_kind": "wb_wallet",
-                    "availability_status": True,
-                    "selected_browser": selected,
-                    "browser_selected": False,
-                    "monitoring": False,
-                    "ready": 0,
-                    "active": 0,
-                    "parallelism": 0,
-                    "manual": 0,
-                }
             capacity = max(1, min(32, int(settings["parallelism"])))
             monitoring = settings["monitoring"] == "1"
             active = db.execute(
@@ -106,12 +72,6 @@ class BrowserBridge:
                     now,
                 ),
             ).fetchone()[0]
-            outstanding = db.execute("SELECT COUNT(*) FROM zephium_tabs").fetchone()[0]
-            retained = (
-                [row[0] for row in db.execute("SELECT marker FROM zephium_tabs")]
-                if browser == "zephium"
-                else None
-            )
             coverage = db.execute(
                 "SELECT COUNT(*) enabled,COALESCE(SUM(last_success IS NULL),0) unchecked,MIN(last_success) oldest FROM products WHERE enabled=1"
             ).fetchone()
@@ -126,14 +86,6 @@ class BrowserBridge:
             "protocol": 2,
             "wb_price_kind": "wb_wallet",
             "availability_status": True,
-            "selected_browser": selected,
-            "browser_selected": True,
-            "zephium_desktop_tabs": True,
-            "zephium_native_finish": True,
-            "zephium_tab_limit": True,
-            "zephium_sweep_ack": True,
-            "zephium_outstanding": outstanding,
-            **({"zephium_markers": retained} if retained is not None else {}),
             "monitoring": monitoring or manual > 0,
             "manual": manual,
             "parallelism": capacity,
@@ -158,13 +110,7 @@ class BrowserBridge:
             },
         }
 
-    def job(
-        self,
-        client="local",
-        slot=0,
-        browser="legacy",
-        desktop_tab=False,
-    ):
+    def job(self, client="local", slot=0):
         if not isinstance(client, str) or not re.fullmatch(
             r"[a-zA-Z0-9_-]{1,80}", client
         ):
@@ -177,7 +123,6 @@ class BrowserBridge:
                 {
                     "interval": "600",
                     "monitoring": "0",
-                    "monitor_browser": "auto",
                     "parallelism": "4",
                     "check_timeout": "20",
                     "cooldown_ozon": "0",
@@ -186,8 +131,6 @@ class BrowserBridge:
                 },
                 connection=db,
             )
-            if settings["monitor_browser"] not in ("auto", browser):
-                return None
             interval = max(0, int(settings["interval"]))
             timeout = max(1, min(120, int(settings["check_timeout"])))
             expired = db.execute(
@@ -216,11 +159,6 @@ class BrowserBridge:
                 ).fetchone()
             ):
                 return None
-            if browser == "zephium" and desktop_tab:
-                if self.sweep and (
-                    self.sweep["running"] or self.sweep["until"] > time.monotonic()
-                ):
-                    return None
             p = db.execute(
                 "SELECT * FROM products WHERE enabled=1 AND ((? AND next_check<=?) OR id IN (SELECT product_id FROM manual_checks)) "
                 "AND id NOT IN (SELECT product_id FROM check_jobs) "
@@ -248,12 +186,6 @@ class BrowserBridge:
                 price_kind="wb_wallet" if p["market"] == "wb" else "ozon_card",
                 wb_dest=settings["wb_dest"],
             )
-            if browser == "zephium" and desktop_tab:
-                marker = f"{job['expires']}-{secrets.token_hex(16)}"
-                db.execute("INSERT INTO zephium_tabs VALUES(?,?)", (marker, client))
-                job["staging_url"] = (
-                    f"http://127.0.0.1:{self.port}/zephium-tab#{marker}"
-                )
             db.execute(
                 "INSERT INTO check_jobs VALUES(?,?,?,?,?,?)",
                 (
@@ -273,95 +205,7 @@ class BrowserBridge:
                     p["id"],
                 ),
             )
-            if "staging_url" in job:
-                open_normal_browser(job["staging_url"], "zephium")
             return job
-
-    def zephium_cleanup(self, client, token=None, phase=None):
-        if not isinstance(client, str) or not re.fullmatch(
-            r"[a-zA-Z0-9_-]{1,80}", client
-        ):
-            raise ValueError("Неверный клиент")
-        with self.lock, self.store.db() as db:
-            now = time.monotonic()
-            if self.store.setting("monitor_browser", "auto") not in ("auto", "zephium"):
-                raise RuntimeError("Для мониторинга выбран другой браузер")
-            if db.execute(
-                "SELECT 1 FROM check_jobs WHERE expires>?", (int(time.time()),)
-            ).fetchone():
-                raise RuntimeError("Дождитесь завершения проверок")
-            if token is None:
-                if self.sweep and (self.sweep["running"] or self.sweep["until"] > now):
-                    if self.sweep["client"] != client or self.sweep["running"]:
-                        raise RuntimeError("Очистка уже выполняется")
-                else:
-                    marker = secrets.token_hex(16)
-                    url = f"http://127.0.0.1:{self.port}/zephium-keeper/{marker}"
-                    open_normal_browser(url, "zephium")
-                    self.sweep = {
-                        "token": marker,
-                        "client": client,
-                        "url": url,
-                        "until": now + 45,
-                        "running": False,
-                    }
-                return {"url": self.sweep["url"], "token": self.sweep["token"]}
-            state = self.sweep
-            if (
-                not state
-                or state["until"] <= now
-                or state["running"]
-                or state["token"] != token
-                or state["client"] != client
-            ):
-                raise RuntimeError("Запрос очистки устарел. Повторите очистку")
-            if phase == "confirm":
-                if not state.get("awaiting_confirmation"):
-                    raise RuntimeError("Закрытие вкладок ещё не подтверждено")
-                db.execute("DELETE FROM zephium_tabs WHERE client=?", (client,))
-                self.sweep = None
-                return {"ok": True}
-            if state.get("awaiting_confirmation"):
-                raise RuntimeError("Ожидаем подтверждения закрытия от браузера")
-            state.update(running=True, until=now + 130)
-        try:
-            count, markers = close_zephium_siblings(token)
-            self.release_closed_tabs(markers)
-        except Exception:
-            with self.lock:
-                self.sweep = None
-            raise
-        with self.lock:
-            if phase == "close":
-                state.update(
-                    running=False,
-                    awaiting_confirmation=True,
-                    until=time.monotonic() + 20,
-                )
-            else:
-                self.sweep = None
-        return {"closed": count}
-
-    def release_closed_tabs(self, markers):
-        if markers:
-            with self.store.db() as db:
-                db.executemany(
-                    "DELETE FROM zephium_tabs WHERE marker=?", [(m,) for m in markers]
-                )
-
-    def confirm_closed_zephium_tabs(self):
-        with self.lock, self.store.session(immediate=True) as db:
-            if (
-                self.store.setting("monitoring", "0") == "1"
-                or db.execute("SELECT 1 FROM manual_checks").fetchone()
-                or db.execute(
-                    "SELECT 1 FROM check_jobs WHERE expires>?", (int(time.time()),)
-                ).fetchone()
-            ):
-                raise ValueError(
-                    "Остановите мониторинг и дождитесь завершения проверок"
-                )
-            db.execute("DELETE FROM zephium_tabs")
 
     def result(self, payload):
         with self.lock, self.store.session(immediate=True) as db:
@@ -535,16 +379,13 @@ class BrowserBridge:
                 host = self.headers.get("Host", "")
                 return (
                     host == f"127.0.0.1:{bridge.port}"
+                    and self.headers.get("X-PaintWatch-Browser") == "chrome"
                     and self.origin_allowed()
                     and hmac.compare_digest(
                         self.headers.get("Authorization", "").encode(),
                         f"Bearer {bridge.key}".encode(),
                     )
                 )
-
-            def browser(self):
-                value = self.headers.get("X-PaintWatch-Browser")
-                return value if value in ("chrome", "zephium", "msedge") else "legacy"
 
             def do_OPTIONS(self):
                 if not self.origin_allowed():
@@ -562,36 +403,14 @@ class BrowserBridge:
                 self.end_headers()
 
             def do_GET(self):
-                if (
-                    self.path == "/zephium-tab"
-                    or re.fullmatch(
-                        r"/zephium-finish/[0-9]{10}-[0-9a-f]{32}", self.path
+                if not self.authorized():
+                    self.reply(
+                        403,
+                        {"error": "Требуется подключённое расширение Google Chrome"},
                     )
-                    or re.fullmatch(r"/zephium-keeper/[0-9a-f]{32}", self.path)
-                ) and self.headers.get("Host") == f"127.0.0.1:{bridge.port}":
-                    body = b"<!doctype html><meta charset=utf-8><title>PaintWatch</title>PaintWatch"
-                    if self.path.startswith("/zephium-keeper/"):
-                        title = "PaintWatch " + self.path.rsplit("/", 1)[1]
-                        body = f"<!doctype html><meta charset=utf-8><title>{title}</title>PaintWatch".encode()
-                    if self.path.startswith("/zephium-finish/"):
-                        title = "PaintWatch done " + self.path.rsplit("/", 1)[1]
-                        body = f"<!doctype html><meta charset=utf-8><title>{title}</title>PaintWatch".encode()
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/html; charset=utf-8")
-                    self.send_header("Cache-Control", "no-store")
-                    self.send_header(
-                        "Content-Security-Policy",
-                        "default-src 'none'; frame-ancestors 'none'",
-                    )
-                    self.send_header("Referrer-Policy", "no-referrer")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
-                elif not self.authorized():
-                    self.reply(403, {"error": "Код подключения не принят"})
                 elif self.path == "/v1/status":
-                    bridge.touch(self.browser())
-                    self.reply(200, bridge.status(self.browser()))
+                    bridge.touch()
+                    self.reply(200, bridge.status())
                 else:
                     self.reply(404, {"error": "Not found"})
 
@@ -607,7 +426,7 @@ class BrowserBridge:
                     payload = json.loads(self.rfile.read(size) or b"{}")
                     if not isinstance(payload, dict):
                         raise ValueError
-                    bridge.touch(self.browser())
+                    bridge.touch()
                     if self.path == "/v1/next":
                         if payload.get("protocol") != 2:
                             self.reply(
@@ -617,51 +436,14 @@ class BrowserBridge:
                                 },
                             )
                             return
-                        if self.browser() == "zephium" and (
-                            payload.get("desktop_tab") is not True
-                            or payload.get("native_finish") is not True
-                        ):
-                            self.reply(
-                                409,
-                                {
-                                    "error": "Обновите extension-Zephium до версии 0.4.19"
-                                },
-                            )
-                            return
                         self.reply(
                             200,
                             {
                                 "job": bridge.job(
                                     payload.get("client"),
                                     payload.get("slot"),
-                                    self.browser(),
-                                    desktop_tab=payload.get("desktop_tab") is True,
                                 )
                             },
-                        )
-                    elif self.path == "/v1/close-tabs" and self.browser() == "zephium":
-                        markers = payload.get("markers")
-                        if (
-                            not isinstance(markers, list)
-                            or not 1 <= len(markers) <= 128
-                            or any(
-                                not isinstance(m, str)
-                                or not re.fullmatch(r"[0-9]{10}-[0-9a-f]{32}", m)
-                                for m in markers
-                            )
-                        ):
-                            raise ValueError("Неверная метка вкладки")
-                        closed = bridge.finished_tabs.close_rows(markers)
-                        bridge.release_closed_tabs(closed)
-                        self.reply(200, {"closed": closed})
-                    elif self.path == "/v1/sweep" and self.browser() == "zephium":
-                        self.reply(
-                            200,
-                            bridge.zephium_cleanup(
-                                payload.get("client"),
-                                payload.get("token"),
-                                payload.get("phase"),
-                            ),
                         )
                     elif self.path == "/v1/result":
                         bridge.result(payload)
@@ -674,7 +456,7 @@ class BrowserBridge:
                     self.reply(409, {"error": "Задание или данные не приняты"})
 
         try:
-            self.server = BridgeHTTPServer(("127.0.0.1", self.port), Handler)
+            self.server = ThreadingHTTPServer(("127.0.0.1", self.port), Handler)
         except OSError:
             raise RuntimeError(
                 "Не удалось открыть локальное подключение расширения: порт 18765 занят"
@@ -691,4 +473,3 @@ class BrowserBridge:
             self.server.shutdown()
             self.server.server_close()
             self.thread.join(timeout=5)
-        self.finished_tabs.stop()

@@ -14,11 +14,11 @@ if ($LASTEXITCODE -ne 0) { throw 'Dependency installation failed.' }
 if ($LASTEXITCODE -ne 0) { throw 'Tests failed.' }
 & .\.venv\Scripts\ruff.exe check .
 if ($LASTEXITCODE -ne 0) { throw 'Lint failed.' }
-& $pythonExe -m PyInstaller --noconfirm --clean --windowed --onedir --name PaintWatch --add-data "paintwatch/zephium_cleanup.ps1;paintwatch" --collect-all playwright --hidden-import pystray._win32 --exclude-module pystray._darwin --exclude-module pystray._xorg --exclude-module pystray._gtk --exclude-module pystray._appindicator run_app.py
+& $pythonExe -m PyInstaller --noconfirm --clean --windowed --onedir --name PaintWatch --collect-all playwright --hidden-import pystray._win32 --exclude-module pystray._darwin --exclude-module pystray._xorg --exclude-module pystray._gtk --exclude-module pystray._appindicator run_app.py
 if ($LASTEXITCODE -ne 0) { throw 'Windows build failed.' }
 Copy-Item README.md dist\PaintWatch\README.md -Force
 Copy-Item docs\windows.md dist\PaintWatch\WINDOWS.md -Force
 Copy-Item docs\telegram.md dist\PaintWatch\TELEGRAM.md -Force
-& $pythonExe tools/build_extensions.py --app-dir dist/PaintWatch
-if ($LASTEXITCODE -ne 0) { throw 'Extension packaging failed.' }
+$extensionDir = New-Item -Path dist/PaintWatch/extension -ItemType Directory -Force
+Get-ChildItem extension -File | Copy-Item -Destination $extensionDir.FullName -Force
 Write-Host 'Built dist\PaintWatch\PaintWatch.exe. Distribute the entire PaintWatch folder.'

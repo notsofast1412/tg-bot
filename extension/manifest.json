@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "PaintWatch — цены WB и Ozon",
-  "version": "0.4.23",
+  "version": "0.4.24",
   "minimum_chrome_version": "120",
   "description": "Проверка выбранных карточек в обычном браузере и передача цен локальному PaintWatch.",
   "permissions": [
@@ -35,6 +35,5 @@
       ],
       "run_at": "document_end"
     }
-  ],
-  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsAKQzltwPSst6La5+galElI4wjp7w5kHgU8raLFxo0OCJI9DIBPIoNEkx0Wo9fmaKr45MA60WSBaqmdojSB8bqQKCOi5+O434uSw2a/5lW8HikO2wCOvvWwy9O+YUC5taCyWct0g09HyLZMEWaChzPYs6x90xywXNi4KLDZw748xuOoOywm/zRg1UmUuAIfOKtj/udEzWHyZsZS6nryHlQAxMmn9vY7UU5X1Rg7b2t7at+svLwubbrBHBV9H0tlie+1T2/jzhBetp/hWz8IWdpIh6US2hueAtDuvHRqGfpQrIbsFh9VZly326paYVCfza3vHN1VHfABDPyEsaUct6QIDAQAB"
+  ]
 }

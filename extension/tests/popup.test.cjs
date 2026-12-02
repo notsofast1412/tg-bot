@@ -16,7 +16,7 @@ function popup(reply, {tabs, scripting} = {}) {
   return {elements, calls, saved};
 }
 const wbUrl = 'https://www.wildberries.ru/catalog/1465812923/detail.aspx';
-test('Zephium diagnostics query the popup-bound active tab and target only that tab', async () => {
+test('Chrome diagnostics query the popup-bound active tab and target only that tab', async () => {
   for (const tab of [{id: 81, url: wbUrl}, {id: 81}]) {
     const calls = [];
     const tabs = {query: async query => {

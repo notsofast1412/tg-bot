@@ -6,31 +6,31 @@ const vm = require('node:vm');
 const {webcrypto: crypto} = require('node:crypto');
 const {FakeClock, flush} = require('./fake_clock.cjs');
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-function environment({browserId, userAgent = '', browserSelected = true,  desktopStages = [], ready, monitoring = true, existing, count = 1, parallelism = 1, hold = false, stale = false, timeout = 1000, clock, local: initialLocal = {}} = {}) {
+function environment({ready, monitoring = true, existing, count = 1, parallelism = 1, hold = false, stale = false, timeout = 1000, clock, local: initialLocal = {}} = {}) {
   const calls = [], created = [], changed = [], closed = [], pending = [], ruleUpdates = [], rules = new Map(), documents = new Map(), tabs = new Map();
-  const local = {key: 'fixture', enabled: true, ...initialLocal}, session = {};
+  const local = {key: 'fixture', enabled: true, cleanupIntervalMs:30 * 60000, ...initialLocal}, session = {};
   let reads = 0, nextTabId = 2, onMessage;
   if (existing) {
     session.tab_ozon_0 = {id: 1, url: 'https://www.ozon.ru/product/1/'};
     tabs.set(1, {id: 1, url: existing});
     documents.set(1, 'legacy-document');
   }
-  const jobs = Array.from({length: count}, (_, i) => ({id: i + 1, market: 'ozon', article: String(i + 1), variant: '', url: `https://www.ozon.ru/product/${i + 1}/`, lease: `lease${i}`, staging_url: desktopStages[i], timeout_ms: timeout}));
+  const jobs = Array.from({length: count}, (_, i) => ({id: i + 1, market: 'ozon', article: String(i + 1), variant: '', url: `https://www.ozon.ru/product/${i + 1}/`, lease: `lease${i}`, timeout_ms: timeout}));
   const storage = object => ({get: async () => ({...object}), set: async value => Object.assign(object, value), remove: async keys => { for (const key of [].concat(keys)) delete object[key]; }});
   const listener = {addListener() {}};
-  const context = vm.createContext({URL, AbortController, crypto, console, navigator: {userAgent},
+  const context = vm.createContext({URL, AbortController, crypto, console,
     ...(clock ? {Date: clock.Date} : {}),
     setTimeout: clock ? clock.setTimeout : (fn, delay) => setTimeout(fn, delay === 100 ? 0 : delay), clearTimeout: clock ? clock.clearTimeout : clearTimeout,
     fetch: async (url, options) => {
       assert.equal(new URL(url).origin, 'http://127.0.0.1:18765');
       calls.push({url, browser: options.headers['X-PaintWatch-Browser'], body: options.body ? JSON.parse(options.body) : null});
-      const data = url.endsWith('/status') ? {protocol: 2, zephium_desktop_tabs: true, zephium_tab_limit:true, zephium_native_finish: true, browser_selected: browserSelected, ready, monitoring, parallelism, wb_price_kind: 'wb_wallet', availability_status: true} : url.endsWith('/next') ? {job: jobs.shift() || null} : {ok: true};
+      const data = url.endsWith('/status') ? {protocol: 2, ready, monitoring, parallelism, wb_price_kind: 'wb_wallet', availability_status: true} : url.endsWith('/next') ? {job: jobs.shift() || null} : {ok: true};
       return {ok: true, json: async () => data};
     },
     chrome: {
       storage: {local: storage(local), session: storage(session)},
       alarms: {onAlarm: listener, create() {}},
-      runtime: {id: browserId, getManifest: () => ({version: '0.4.8'}), getURL: name => `chrome-extension://paintwatch/${name}`, onInstalled: listener, onStartup: listener, onMessage: {addListener: fn => { onMessage = fn; }}},
+      runtime: {getManifest: () => ({version: '0.4.8'}), getURL: name => `chrome-extension://paintwatch/${name}`, onInstalled: listener, onStartup: listener, onMessage: {addListener: fn => { onMessage = fn; }}},
       declarativeNetRequest: {
         getSessionRules: async () => [...rules.values()],
         updateSessionRules: async options => {
@@ -70,7 +70,7 @@ function environment({browserId, userAgent = '', browserSelected = true,  deskto
   vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'background.js'), 'utf8'), context);
   // Exercise the scheduler explicitly; never leave real polling timers behind in tests.
   vm.runInContext('schedule = () => {}', context);
-  const settle = async () => { await vm.runInContext('Promise.all([...active.values(), maintenance])', context); await flush(); };
+  const settle = async () => { await vm.runInContext('Promise.all([...active.values()])', context); await flush(); };
   return {context, calls, created, changed, closed, local, session, pending, ruleUpdates, rules, settle, tabs, message: (message, sender = {}) => new Promise(reply => onMessage(message, sender, reply))};
 }
 test('background sends a leased result before images finish loading', async () => {
@@ -312,13 +312,13 @@ test('no next-job requests are sent when the desktop reports no eligible work', 
   assert.equal(e.created.length, 0);
 });
 
-const CLEANUP_INTERVAL = 10 * 60 * 1000;
+const CLEANUP_INTERVAL = 30 * 60 * 1000;
 const keeperUrl = 'chrome-extension://paintwatch/idle.html';
 function extraTabs(e) {
   e.tabs.set(100, {id: 100, windowId: 1, url: 'https://example.com/', pinned: true});
   e.tabs.set(101, {id: 101, windowId: 2}); // No permission to read this tab's URL is needed.
 }
-test('after ten minutes all profile tabs close except one idle tab and the timer repeats', async () => {
+test('after thirty minutes all profile tabs close except one idle tab and the timer repeats', async () => {
   const clock = new FakeClock(), e = environment({clock, count: 0, monitoring: false});
   extraTabs(e);
   await e.context.tick();
@@ -539,146 +539,9 @@ test('media blocking is active before product navigation and failed setup closes
   }
 });
 
-test('idle browsers identify themselves and skip job claims and tab sweeps', async () => {
-  for (const [options, name] of [[{}, 'chrome'], [{userAgent:'Mozilla Edg/150'}, 'msedge'],
-    [{browserId:'ncfenelmdhpeekoobppeemhmlhgaopck', userAgent:'Edg/150'}, 'zephium']]) {
-    const e = environment({...options, browserSelected:false, local:{cleanupRequested:true}});
-    extraTabs(e);
-    await e.context.tick();
-    assert.equal(e.calls.length, 1);
-    assert.equal(e.calls[0].browser, name);
-    assert.ok(e.calls[0].url.endsWith('/status'));
-    assert.equal(e.closed.length, 0);
-    assert.equal(e.created.length, 0);
-  }
-});
-
-test('a failed optional Zephium sweep never indefinitely pauses monitoring',async()=>{
-  const e=environment({browserId:zephiumId,count:0,local:{cleanupRequested:true}});
-  e.tabs.set(10,{id:10,url:'https://example.com/',active:true});
-  e.tabs.set(11,{id:11,url:'https://example.org/'});
-  e.context.chrome.tabs.remove=async()=>{};
-  await e.context.tick(); await e.settle();
-  assert.equal(e.local.cleanupRequested,false);
-  assert.ok(e.calls.some(c=>c.url.endsWith('/next')));
-  assert.equal(e.tabs.size,2);
-});
-
-const zephiumId = 'ncfenelmdhpeekoobppeemhmlhgaopck';
-const stagePrefix = 'http://127.0.0.1:18765/zephium-tab#';
-const donePrefix = 'http://127.0.0.1:18765/zephium-finish/';
-function desktopMarker(letter) {
-  return (Math.floor(Date.now()/1000)+60) + '-' + letter.repeat(32);
-}
-test('Zephium submits two prices, then requests native closure of only their marked rows', async () => {
-  for (const lightweight of [true,false]) {
-    const markers = ['a','b'].map(desktopMarker);
-    const e = environment({browserId:zephiumId,count:2,parallelism:2,
-      desktopStages:markers.map(m=>stagePrefix+m),local:{lightweight}});
-    for (const [i,m] of markers.entries()) e.tabs.set(i+10,{id:i+10,url:stagePrefix+m});
-    e.tabs.set(12,{id:12,url:'https://www.ozon.ru/product/1/'});
-    e.context.chrome.scripting = {executeScript:async({target,args:[from,to]})=>{
-      assert.equal(e.tabs.get(target.tabId).url,from);
-      await e.context.chrome.tabs.update(target.tabId,{url:to});
-    }};
-    const fetch=e.context.fetch;
-    e.context.fetch=async (url,opts)=>{
-      if (!url.endsWith('/close-tabs')) return fetch(url,opts);
-      const requested=JSON.parse(opts.body).markers;
-      assert.deepEqual(requested.sort(),markers.slice().sort());
-      for (const [id,tab] of e.tabs) if (markers.some(m=>tab.url===donePrefix+m)) e.tabs.delete(id);
-      return {ok:true,json:async()=>({closed:requested})};
-    };
-    await e.context.tick();await e.settle();
-    assert.deepEqual(e.calls.filter(c=>c.url.endsWith('/result')).map(c=>c.body.price),[35000,35000]);
-    assert.ok(e.calls.filter(c=>c.url.endsWith('/next')).every(c=>c.body.native_finish));
-    assert.ok(markers.every((m,i)=>e.tabs.get(i+10).url===donePrefix+m));
-    await e.context.cleanupTabs(markers);
-    assert.deepEqual([...e.tabs.keys()],[12]);
-    assert.equal(e.session.check_tab_10,undefined);
-    assert.equal(e.ruleUpdates.length>0,lightweight);
-    assert.equal(e.closed.length,0);
-  }
-});
-test('a missing WebView retains its reservation until the native sidebar confirms closure', async () => {
-  const e=environment({browserId:zephiumId,count:0});
-  const marker=desktopMarker('a');
-  e.session.check_tab_57={id:57,stagingUrl:stagePrefix+marker,url:'https://www.ozon.ru/product/1/'};
-  const receipts=[];
-  e.context.fetch=async(url,opts)=>{
-    assert.ok(url.endsWith('/close-tabs'));
-    assert.deepEqual(JSON.parse(opts.body).markers,[marker]);
-    return {ok:true,json:async()=>({closed:receipts})};
-  };
-  await e.context.cleanupTabs([marker]);
-  assert.ok(e.session.check_tab_57);
-  receipts.push(marker);
-  vm.runInContext("retryNativeAt = 0",e.context);
-  await e.context.cleanupTabs([marker]);
-  assert.equal(e.session.check_tab_57,undefined);
-});
-test('orphan recovery targets only the exact legacy extension URL and valid nonce', async () => {
-  const e=environment({browserId:zephiumId,count:0});
-  const marker=desktopMarker('a');
-  const legacy=e.context.chrome.runtime.getURL('close.html')+'#'+marker;
-  const urls=[legacy,legacy+'x','https://example.com/close.html#'+marker,'https://www.ozon.ru/product/1/'];
-  urls.forEach((url,id)=>e.tabs.set(id,{id,url}));
-  e.context.chrome.scripting={executeScript:async({target,args})=>e.context.chrome.tabs.update(target.tabId,{url:args[1]})};
-  e.context.fetch=async(url,opts)=>{
-    assert.deepEqual(JSON.parse(opts.body).markers,[marker]);
-    return {ok:true,json:async()=>({closed:[]})};
-  };
-  await e.context.cleanupTabs([]);
-  assert.deepEqual([...e.tabs.values()].map(t=>t.url),[donePrefix+marker,...urls.slice(1)]);
-});
-
-test('25 check slots can start while five idle tabs and old native receipts remain', async () => {
-  const stages = Array.from({length:25}, (_, i) =>
-    stagePrefix + (Math.floor(Date.now()/1000) + 60) + '-' + i.toString(16).padStart(32,'0'));
-  const e = environment({browserId:zephiumId, count:25, hold:true, parallelism:25, desktopStages:stages});
-  for (const [i,url] of stages.entries()) e.tabs.set(i+20,{id:i+20,url});
-  e.context.chrome.scripting = {executeScript:async ({target,args:[,to]}) =>
-    e.context.chrome.tabs.update(target.tabId,{url:to})};
-  for (let n = 0; n < 5; n++) e.tabs.set(n, {id: n, url: 'https://example.org/'});
-  const fetch = e.context.fetch;
-  let finishCleanup;
-  e.context.fetch = async (url, options) => {
-    if (url.endsWith('/close-tabs')) return new Promise(resolve => {
-      finishCleanup = () => resolve({ok:true, json:async () => ({closed:[]})});
-    });
-    const response = await fetch(url, options);
-    if (!url.endsWith('/status')) return response;
-    const status = await response.json();
-    return {ok:true, json:async () => ({...status, active:0, ready:40, zephium_outstanding:25,
-      zephium_markers:[desktopMarker('c')]})};
-  };
-  await e.context.tick();
-  await flush();
-  assert.equal(new Set(e.calls.filter(c => c.url.endsWith('/next')).map(c => c.body.slot)).size, 25);
-  assert.equal(e.tabs.size, 30);
-  assert.equal(e.pending.length, 25);
-  await e.context.tick();
-  assert.equal(e.calls.filter(c => c.url.endsWith('/next')).length, 25);
-  for (const resolve of e.pending) resolve();
-  finishCleanup();
-  await e.settle();
-});
-
-test('upgrade shortens a saved half-hour deadline', async () => {
+test('upgrade replaces the old ten-minute deadline and preserves the new deadline on restart', async () => {
   const clock = new FakeClock();
-  const e = environment({clock, count:0, local:{cleanupNextAt:clock.now + 25 * 60000}});
+  const e = environment({clock, count:0, local:{cleanupIntervalMs:undefined, cleanupNextAt:clock.now + 10 * 60000}});
   await e.context.tick();
-  assert.equal(e.local.cleanupNextAt, clock.now + 10 * 60000);
-});
-
-test('Zephium sweep verifies the keeper despite internal WebViews; real and pending pages prevent confirmation', () => {
-  const e = environment({browserId:zephiumId});
-  const keeper = 'http://127.0.0.1:18765/zephium-keeper/' + 'a'.repeat(32);
-  const host = e.context.chrome.runtime.getURL('zephium-windows-host/host.html');
-  const tabs = [{url:host},{url:keeper},{url:'about:blank'}];
-  assert.ok(e.context.zephiumSweepConfirmed(tabs, keeper));
-  for (const extra of [{}, {url:host+'?'}, {url:'https://www.ozon.ru/'}, {url:'about:blank',pendingUrl:'https://example.com/'}]) {
-    assert.equal(e.context.zephiumSweepConfirmed([...tabs, extra], keeper), false);
-  }
-  assert.equal(e.context.zephiumSweepConfirmed([{url:host},{url:'about:blank'}], keeper), false);
+  assert.equal(e.local.cleanupNextAt, clock.now + 30 * 60000);
 });

@@ -132,57 +132,23 @@ def autostart(enabled):
                 pass
 
 
-def zephium_executable():
-    if sys.platform == "win32":
-        import winreg
-
-        try:
-            with winreg.OpenKey(
-                winreg.HKEY_CURRENT_USER,
-                r"Software\Clients\StartMenuInternet\Zephium\shell\open\command",
-            ) as key:
-                value, _ = winreg.QueryValueEx(key, "")
-            registered = Path(value.strip().strip('"'))
-            if registered.is_absolute() and registered.is_file():
-                return registered
-        except OSError:
-            pass
-        for base in ("LOCALAPPDATA", "PROGRAMFILES", "PROGRAMFILES(X86)"):
-            if directory := os.getenv(base):
-                for binary in ("zephium-desktop.exe", "Zephium.exe"):
-                    path = Path(directory) / "Zephium" / binary
-                    if path.is_file():
-                        return path
-    raise RuntimeError(
-        "Zephium не найден. Запустите установленный Zephium в этом сеансе Windows"
-    )
-
-
-def open_normal_browser(url, browser="chrome"):
+def open_normal_browser(url):
+    import shutil
     import subprocess
-    import webbrowser
 
-    if browser == "zephium":
-        try:
-            subprocess.Popen([str(zephium_executable()), url])
-        except OSError as error:
-            raise RuntimeError("Windows не удалось запустить Zephium") from error
-        return
     if sys.platform == "win32":
-        suffix = (
-            Path("Google/Chrome/Application/chrome.exe")
-            if browser == "chrome"
-            else Path("Microsoft/Edge/Application/msedge.exe")
-        )
-        for base in (
-            os.getenv("PROGRAMFILES"),
-            os.getenv("PROGRAMFILES(X86)"),
-            os.getenv("LOCALAPPDATA"),
-        ):
-            if base and (path := Path(base) / suffix).is_file():
-                subprocess.Popen([str(path), url])
-                return
-    webbrowser.open(url)
+        for base in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
+            directory = os.getenv(base)
+            if directory:
+                path = Path(directory) / "Google/Chrome/Application/chrome.exe"
+                if path.is_file():
+                    subprocess.Popen([str(path), url])
+                    return
+    for name in ("chrome.exe", "google-chrome", "google-chrome-stable"):
+        if path := shutil.which(name):
+            subprocess.Popen([path, url])
+            return
+    raise RuntimeError("Google Chrome не найден. Установите Google Chrome и повторите.")
 
 
 def extension_directory():
@@ -192,110 +158,3 @@ def extension_directory():
         else Path(__file__).resolve().parent.parent
     )
     return base / "extension"
-
-
-def zephium_automation_command():
-    shell = (
-        Path(os.environ["SystemRoot"])
-        / "System32/WindowsPowerShell/v1.0/powershell.exe"
-    )
-    script = Path(__file__).with_name("zephium_cleanup.ps1").read_text(encoding="utf-8")
-    return [str(shell), "-NoProfile", "-NonInteractive", "-STA", "-Command", script]
-
-
-def close_zephium_siblings(token):
-    """Close the visible tab rows in the Zephium sidebar containing the keeper."""
-    import re
-    import subprocess
-
-    if sys.platform != "win32" or not re.fullmatch("[0-9a-f]{32}", token):
-        raise RuntimeError("Для очистки нужен Zephium в Windows")
-    try:
-        completed = subprocess.run(
-            zephium_automation_command(),
-            env={
-                **os.environ,
-                "PAINTWATCH_KEEPER": token,
-                "PAINTWATCH_CLOSE_MODE": "sweep",
-                "PAINTWATCH_ZEPHIUM_EXE": str(zephium_executable()),
-            },
-            capture_output=True,
-            timeout=109,
-            creationflags=subprocess.CREATE_NO_WINDOW,
-        )
-        parts = completed.stdout.split()
-        if completed.returncode == 0 and parts and parts[0].isdigit():
-            return int(parts[0]), [
-                p.decode("ascii")
-                for p in parts[1:]
-                if re.fullmatch(rb"[0-9]{10}-[0-9a-f]{32}", p)
-            ]
-    except (subprocess.TimeoutExpired, OSError):
-        pass
-    raise RuntimeError(
-        "Не удалось подтвердить очистку. Откройте боковую панель Zephium в проверочном окне и повторите"
-    )
-
-
-class ZephiumFinishedTabs:
-    """Share one UI Automation process across batches while PaintWatch is running."""
-
-    def __init__(self):
-        import threading
-
-        self.lock = threading.Lock()
-        self.process = None
-
-    def close_rows(self, markers):
-        import subprocess
-        import threading
-
-        if sys.platform != "win32":
-            raise RuntimeError(
-                "Для закрытия проверочных вкладок нужен Zephium в Windows"
-            )
-        with self.lock:
-            if self.process is None or self.process.poll() is not None:
-                self._stop()
-                self.process = subprocess.Popen(
-                    zephium_automation_command(),
-                    env={
-                        **os.environ,
-                        "PAINTWATCH_CLOSE_MODE": "finished",
-                        "PAINTWATCH_ZEPHIUM_EXE": str(zephium_executable()),
-                    },
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
-                    text=True,
-                    encoding="ascii",
-                    creationflags=subprocess.CREATE_NO_WINDOW,
-                )
-            process = self.process
-            timeout = threading.Timer(12, process.kill)
-            timeout.start()
-            try:
-                process.stdin.write(" ".join(markers) + "\n")
-                process.stdin.flush()
-                answer = process.stdout.readline()
-                if not answer:
-                    raise OSError("Worker stopped")
-                return sorted(set(answer.split()).intersection(markers))
-            except OSError as error:
-                self._stop()
-                raise RuntimeError("Zephium не подтвердил закрытие вкладок") from error
-            finally:
-                timeout.cancel()
-                timeout.join()
-
-    def _stop(self):
-        if self.process is not None:
-            self.process.kill()
-            self.process.wait()
-            self.process.stdin.close()
-            self.process.stdout.close()
-            self.process = None
-
-    def stop(self):
-        with self.lock:
-            self._stop()
