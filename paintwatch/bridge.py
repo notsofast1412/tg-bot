@@ -401,7 +401,10 @@ class BrowserBridge:
                     if search_redirect:
                         evidence = ("ozon_sold_out_search",)
                     elif ref.market == "wb":
-                        evidence += ("wb_sold_out_purchase_panel",)
+                        evidence += (
+                            "wb_sold_out_purchase_panel",
+                            "wb_wallet_price_missing",
+                        )
                     if (
                         payload.get("availability") != "out_of_stock"
                         or payload.get("evidence") not in evidence

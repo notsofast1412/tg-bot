@@ -465,10 +465,47 @@ class BrowserSessionTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(bridge.status()["active"], 0)
 
+    async def test_wb_missing_wallet_at_deadline_records_quiet_sold_out(self):
+        ref = parse_ref("969829335", "wb")
+        await self.page.route(
+            "**/*",
+            lambda route: route.fulfill(
+                content_type="text/html; charset=utf-8",
+                body="<h1>Краска Belazo</h1>",
+            ),
+        )
+        await self.page.goto(ref.url)
+        await self.page.evaluate(
+            "window.chrome={runtime:{onMessage:{addListener:fn=>window.collectListener=fn}}}"
+        )
+        folder = Path(__file__).resolve().parent.parent / "extension"
+        for script in ("extractor.js", "content.js"):
+            await self.page.add_script_tag(path=str(folder / script))
+        self.store.add([ref], "", "#arton")
+        pid = self.store.products()[0]["id"]
+        self.store.failure(pid, PriceError("Старая ошибка"), 600)
+        self.store.request_single_check(pid)
+        bridge = BrowserBridge(self.store, "fixture")
+        job = bridge.job()
+        result = await self.page.evaluate(
+            """job => new Promise(resolve => collectListener({type:'paintwatch.collect',
+            job:{...job,deadline:Date.now()+500,timeout_ms:500}}, {}, resolve))""",
+            job,
+        )
+        self.assertEqual(result["evidence"], "wb_wallet_price_missing")
+        bridge.result({**result, "id": pid, "lease": job["lease"]})
+        product = self.store.product(pid)
+        self.assertEqual(
+            (product["status"], product["price"], product["failures"]),
+            ("Товар закончился", None, 0),
+        )
+        self.assertFalse(self.store.queue())
+
     async def test_wb_sold_out_in_purchase_panel_without_adjacent_favorite(self):
         script = Path(__file__).resolve().parent.parent / "extension" / "extractor.js"
         await self.page.add_script_tag(path=str(script))
         for panel in (
+            '<div><h2 class="mo-typography soldOutProduct--CtIDk">Нет в&nbsp;наличии</h2></div>',
             '<section data-testid="buy-box"><h2>Нет в наличии</h2></section>',
             '<aside class="product-page__order"><button disabled>Нет в наличии</button></aside>',
             "<aside><header><h2>Нет в наличии</h2></header><hr><footer><button>В избранное</button></footer></aside>",
@@ -559,6 +596,8 @@ class BrowserSessionTests(unittest.IsolatedAsyncioTestCase):
             '<div class="recommendations"><div class="order-block"><h2>Нет в наличии</h2></div></div>',
             '<div class="order-block"><h2 hidden>Нет в наличии</h2><span>Нет цены</span></div>',
             '<div class="order-block"><h2>Нет в наличии</h2></div><button>Купить сейчас</button>',
+            '<div class="recommendations"><h2 class="soldOutProduct--CtIDk">Нет в наличии</h2></div>',
+            '<h2 hidden class="soldOutProduct--CtIDk">Нет в наличии</h2>',
             "<aside><h2>Нет в наличии</h2></aside>",
             "<button>В избранное</button>",
             "<p>Нет в наличии</p>",

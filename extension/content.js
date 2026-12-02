@@ -15,6 +15,7 @@
     const navigationStatus = performance.getEntriesByType('navigation')[0]?.responseStatus;
     if (navigationStatus === 429) return error('Страница просит снизить частоту (HTTP 429)', 'rate_limit', 60);
     if ([401, 403, 498].includes(navigationStatus)) return error(`Страница ограничила доступ (HTTP ${navigationStatus})`, 'access');
+    if (current.market === 'wb' && navigationStatus >= 400) return error(`Страница вернула HTTP ${navigationStatus}`);
     // Leave a small margin for replying before the background worker's hard deadline.
     const deadline = Math.min(job.deadline ? job.deadline - Math.min(150, (job.timeout_ms || 20000) * 0.05) : Date.now() + 20000, Date.now() + 120000);
     if (job.documentId && job.documentId !== documentId) return error('Документ карточки уже изменился');
@@ -47,10 +48,18 @@
         const value = read();
         if (value) return value;
       }
-      if (current.market === 'wb' || parser.ref(location.href).view === 'sold_out_search') {
-        return (await watcher.promise) || error(current.market === 'wb'
-          ? 'Видимая цена с WB Кошельком не подтверждена. Откройте карточку и запустите диагностику цены в расширении'
-          : 'Ozon перешёл в поиск, но отсутствие исходного товара не подтверждено');
+      if (current.market === 'wb') {
+        const final = await watcher.promise;
+        if (final) return final;
+        const count = parser.wbPriceValues(document).size;
+        if (count > 1) return error('На странице разные подтверждённые цены по WB Карте');
+        if (count === 1) return error('Продавец или вариант товара WB не подтверждён');
+        if (!document.body?.innerText.trim()) return error('Карточка WB не загрузилась');
+        // Monitoring policy for WB after the price observation window expires.
+        return {kind: 'sold_out', availability: 'out_of_stock', evidence: 'wb_wallet_price_missing'};
+      }
+      if (parser.ref(location.href).view === 'sold_out_search') {
+        return (await watcher.promise) || error('Ozon перешёл в поиск, но отсутствие исходного товара не подтверждено');
       }
       if (Date.now() >= deadline) return error('Время проверки истекло');
       const fallback = apiPrice(current, job, deadline, controller);

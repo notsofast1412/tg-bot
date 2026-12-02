@@ -5,7 +5,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 const {webcrypto: crypto} = require('node:crypto');
 const {FakeClock, flush} = require('./fake_clock.cjs');
-async function collect({market = 'ozon', status = 200, body = '<html>Not JSON</html>', navigation = 200, visible = false, soldOut = false, redirect = false, retryAfter = null, mutate = false, documentId, mutationDelay = 5, seller = false, timeout = 200} = {}) {
+async function collect({market = 'ozon', walletPrices, status = 200, body = '<html>Not JSON</html>', navigation = 200, visible = false, soldOut = false, redirect = false, retryAfter = null, mutate = false, documentId, mutationDelay = 5, seller = false, timeout = 200} = {}) {
   let callback, requests = 0;
   const article = market === 'wb' ? '708052242' : '196525150';
   const url = market === 'wb' ? `https://www.wildberries.ru/catalog/${article}/detail.aspx` : redirect ? `https://www.ozon.ru/search/?product_id=${article}` : `https://www.ozon.ru/product/${article}/`;
@@ -24,6 +24,7 @@ async function collect({market = 'ozon', status = 200, body = '<html>Not JSON</h
     chrome: {runtime: {onMessage: {addListener: fn => { callback = fn; }}}}
   });
   for (const file of ['extractor.js', 'content.js']) vm.runInContext(fs.readFileSync(path.join(__dirname, '..', file), 'utf8'), context);
+  context.PaintWatchExtract.wbPriceValues = () => new Set(walletPrices ?? (detected ? [price.price] : []));
   context.PaintWatchExtract.visible = () => detected ? price : null;
   context.PaintWatchExtract.soldOut = () => soldOut && detected ? {kind: 'sold_out', availability: 'out_of_stock', evidence: redirect ? 'ozon_sold_out_search' : 'product_sold_out_heading'} : null;
   const result = await new Promise(resolve => callback({type: 'paintwatch.collect', job: {market, article, variant: '', wb_dest: '-1257786', documentId, timeout_ms: timeout, deadline: Date.now() + timeout, seller: seller ? '123' : ''}}, {}, resolve));
@@ -89,9 +90,15 @@ test('WB waits for its wallet price and still never requests the ordinary-price 
 });
 test('WB does not substitute an API product price if no wallet price appears', async () => {
   const {result, requests} = await collect({market: 'wb'});
-  assert.equal(result.code, 'unavailable');
-  assert.match(result.error, /WB Кошельком/);
+  assert.equal(result.kind, 'sold_out');
+  assert.equal(result.evidence, 'wb_wallet_price_missing');
   assert.equal(result.price, undefined); assert.equal(requests, 0);
+});
+test('WB price conflicts, seller mismatch and HTTP failures stay errors', async () => {
+  for (const options of [{walletPrices:[100,200]}, {visible:true, seller:true}, {navigation:503}, {navigation:498}]) {
+    const {result} = await collect({market:'wb', ...options});
+    assert.ok(result.error); assert.equal(result.kind, undefined);
+  }
 });
 test('a confirmed sold-out redirect returns immediately without seller or price requirements', async () => {
   const {result, requests} = await collect({redirect: true, soldOut: true, visible: true, seller: true});

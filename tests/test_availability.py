@@ -124,6 +124,7 @@ class AvailabilityTests(unittest.TestCase):
         for changes in (
             {"url": REDIRECT.replace("5517253050", "1")},
             {"price": 35000},
+            {"url": self.ref.url, "evidence": "wb_wallet_price_missing"},
             {"availability": "unknown"},
             {"evidence": "product_sold_out_heading"},
             {"url": self.ref.url, "evidence": "wb_sold_out_purchase_panel"},

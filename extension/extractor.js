@@ -281,6 +281,12 @@
     const controls = [...doc.querySelectorAll(actions)];
     const canBuy = () => controls.some(node => matchesText(node, purchaseText) && !node.closest(secondary) &&
       !node.matches(':disabled,[aria-disabled="true"]'));
+    // WB gives the main unavailable heading a CSS-module class. Its suffix changes between builds.
+    for (const heading of doc.querySelectorAll('h2[class*="soldOutProduct--"]')) {
+      if ([...heading.classList].some(token => token.startsWith('soldOutProduct--')) &&
+          label(heading) && !heading.closest('[inert],nav,[itemprop="description"],[class*="description" i]') &&
+          !canBuy() && !wbPriceValues(doc).size) return true;
+    }
     // The main order panel can lose its favorite CTA or render the stock label inside a disabled button.
     for (const panel of doc.querySelectorAll(buyBox)) {
       if (!panel.closest(secondary) && [...panel.querySelectorAll(labels)].some(label)) return !canBuy();
@@ -384,7 +390,7 @@
         }))
       }))};
   }
-  const api = {ref, money, amounts, cardAmount, cleanOzon, cleanWb, visible, soldOut, diagnose};
+  const api = {ref, money, amounts, cardAmount, cleanOzon, cleanWb, visible, soldOut, diagnose, wbPriceValues};
   globalThis.PaintWatchExtract = api;
   if (typeof module !== 'undefined') module.exports = api;
 })();
