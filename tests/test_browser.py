@@ -465,11 +465,34 @@ class BrowserSessionTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(bridge.status()["active"], 0)
 
+    async def test_wb_sold_out_in_purchase_panel_without_adjacent_favorite(self):
+        script = Path(__file__).resolve().parent.parent / "extension" / "extractor.js"
+        await self.page.add_script_tag(path=str(script))
+        for panel in (
+            '<section data-testid="buy-box"><h2>Нет в наличии</h2></section>',
+            '<aside class="product-page__order"><button disabled>Нет в наличии</button></aside>',
+            "<aside><header><h2>Нет в наличии</h2></header><hr><footer><button>В избранное</button></footer></aside>",
+            '<div class="order-block"><h3>Товар временно отсутствует</h3><button>Сообщить о поступлении</button></div>',
+        ):
+            with self.subTest(panel=panel):
+                await self.page.set_content("<main><h1>Краска</h1>" + panel + "</main>")
+                result = await self.page.evaluate(
+                    "PaintWatchExtract.soldOut(document,{market:'wb',article:'1461941246'})"
+                )
+                self.assertEqual(
+                    result and result["evidence"], "wb_sold_out_purchase_panel"
+                )
+
     async def test_wb_sold_out_requires_current_visible_unavailable_offer(self):
         script = Path(__file__).resolve().parent.parent / "extension" / "extractor.js"
         await self.page.add_script_tag(path=str(script))
         sold = "<h2>Нет в наличии</h2><button>В избранное</button>"
         for fragment in (
+            '<div class="order-block"><div class="size-selector"><button disabled>Нет в наличии</button></div></div>',
+            '<div class="recommendations"><div class="order-block"><h2>Нет в наличии</h2></div></div>',
+            '<div class="order-block"><h2 hidden>Нет в наличии</h2><span>Нет цены</span></div>',
+            '<div class="order-block"><h2>Нет в наличии</h2></div><button>Купить сейчас</button>',
+            "<aside><h2>Нет в наличии</h2></aside>",
             "<button>В избранное</button>",
             "<p>Нет в наличии</p>",
             f'<div role="tooltip">{sold}</div>',
