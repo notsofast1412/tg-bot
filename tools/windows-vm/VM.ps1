@@ -1,6 +1,6 @@
 ﻿#requires -Version 5.1
 param(
-    [ValidateSet('Menu','Measure','Apply','Restore')][string]$Action = 'Menu',
+    [ValidateSet('Menu','Measure','Apply','Restore','ListApps','RemoveApps')][string]$Action = 'Menu',
     [ValidateRange(1,60)][int]$Samples = 12
 )
 $ErrorActionPreference = 'Stop'
@@ -84,13 +84,48 @@ public static extern bool Set(uint action, uint param, System.IntPtr enabled, ui
     } finally { $lock.Dispose() }
 }
 
+function Get-OptionalApps {
+    $optionalNames = @(
+        'Microsoft.BingNews','Microsoft.BingWeather','Microsoft.GamingApp',
+        'Microsoft.XboxApp','Microsoft.XboxGameOverlay','Microsoft.XboxGamingOverlay',
+        'Microsoft.XboxSpeechToTextOverlay','Microsoft.MicrosoftSolitaireCollection',
+        'Microsoft.YourPhone','Microsoft.SkypeApp','MicrosoftTeams','MSTeams',
+        'Microsoft.ZuneMusic','Microsoft.ZuneVideo','Microsoft.Todos',
+        'Clipchamp.Clipchamp','Microsoft.WindowsFeedbackHub','Microsoft.MixedReality.Portal'
+    )
+    Get-AppxPackage | Where-Object {
+        $optionalNames -contains $_.Name -and !$_.IsFramework -and !$_.NonRemovable -and !$_.IsResourcePackage
+    } | Sort-Object Name
+}
+
+function Review-Apps([bool]$remove) {
+    $apps = @(Get-OptionalApps)
+    if (!$apps.Count) { Write-Host 'В этом профиле нет приложений из списка удаления.'; return }
+    $apps | Select-Object Name,Version | Format-Table -AutoSize | Out-Host
+    if (!$remove) { return }
+    Write-Host 'Удаление затронет перечисленные приложения текущего пользователя и может стереть их локальные данные. Пункт 3 восстанавливает только визуальные настройки.'
+    if ((Read-Host 'Для удаления введите УДАЛИТЬ') -cne 'УДАЛИТЬ') { Write-Host 'Отменено.'; return }
+    $log = Join-Path $folder ("apps-" + (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + ".txt")
+    foreach ($app in $apps) {
+        try {
+            Remove-AppxPackage -Package $app.PackageFullName -ErrorAction Stop
+            $line = "Удалено: $($app.PackageFullName)"
+        } catch { $line = "Ошибка: $($app.Name): $($_.Exception.Message)" }
+        $line | Out-File -FilePath $log -Encoding utf8 -Append
+        Write-Host $line
+    }
+    Write-Host "Журнал: $log"
+}
+
 switch ($Action) {
+    ListApps { Review-Apps $false }
+    RemoveApps { Review-Apps $true }
     Measure { Measure-VM }
     Apply { Edit-Effects $false }
     Restore { Edit-Effects $true }
     Menu {
         do {
-            Write-Host "`n1. Измерить CPU и память (~1 минута)`n2. Отключить анимацию элементов интерфейса и прозрачность`n3. Восстановить эти настройки`n4. Открыть список автозагрузки Windows`n0. Выход"
+            Write-Host "`n1. Измерить CPU и память (~1 минута)`n2. Отключить анимацию элементов интерфейса и прозрачность`n3. Восстановить эти настройки`n4. Открыть список автозагрузки Windows`n5. Показать необязательные приложения`n6. Удалить необязательные приложения из списка`n7. Открыть список остальных установленных программ`n0. Выход"
             $choice = Read-Host 'Номер'
             try {
                 switch ($choice) {
@@ -98,6 +133,9 @@ switch ($Action) {
                     '2' { Edit-Effects $false }
                     '3' { Edit-Effects $true }
                     '4' { Start-Process 'ms-settings:startupapps' }
+                    '5' { Review-Apps $false }
+                    '6' { Review-Apps $true }
+                    '7' { Start-Process 'ms-settings:appsfeatures' }
                 }
             } catch { Write-Host $_.Exception.Message -ForegroundColor Red }
         } while ($choice -ne '0')
