@@ -1,0 +1,42 @@
+name: Verify dedicated VM utility on Windows
+on:
+  push:
+    branches: [qa/dedicated-vm-024]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test packaged PowerShell utility
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Expand-Archive downloads/PaintWatch-Windows-VM.zip packed
+          $script = (Resolve-Path packed/VM.ps1).Path
+          & $script -Action Measure -Samples 1
+          $path = Join-Path $env:LOCALAPPDATA 'PaintWatch-VM'
+          $data = Get-Content (Get-ChildItem "$path/measure-*.json" | Select-Object -First 1).FullName -Raw | ConvertFrom-Json
+          if (!$data.Top_CPU.Count -or !$data.Top_RAM.Count -or $data.RAM_total_MiB -lt 100) {throw 'Incomplete measurement'}
+          & $script -Action Apply
+          $backup = Get-Content "$path/original-settings.json" -Raw
+          & $script -Action Apply
+          if ($backup -ne (Get-Content "$path/original-settings.json" -Raw)) {throw 'Backup overwritten'}
+          & $script -Action Restore
+          if (Test-Path "$path/original-settings.json") {throw 'Restore incomplete'}
+          $original = $backup | ConvertFrom-Json
+          $value = 0
+          if (![PaintWatchVM.Effects]::Get(0x1042,0,[ref]$value,0) -or $value -ne $original.Animation) {throw 'Animation restoration failed'}
+          & $script -Action ListApps
+          function Get-AppxPackage {foreach ($name in 'Microsoft.WindowsStore','Microsoft.XboxApp','Microsoft.YourPhone','Microsoft.ZuneMusic') {
+            [pscustomobject]@{Name=$name; Version='1.0'; IsFramework=($name -eq 'Microsoft.ZuneMusic'); NonRemovable=($name -eq 'Microsoft.YourPhone'); PackageFullName=$name}
+          }}
+          $global:removed = @()
+          function Remove-AppxPackage {param($Package) $global:removed += $Package}
+          function Read-Host { 'cancel' }
+          & $script -Action RemoveApps
+          if ($global:removed.Count) { throw 'Cancelled action removed packages' }
+          function Read-Host { -join ([char[]](1059,1044,1040,1051,1048,1058,1068)) }
+          & $script -Action RemoveApps
+          if ($global:removed.Count -ne 1 -or $global:removed[0] -ne 'Microsoft.XboxApp') {throw 'Package scope wrong'}
