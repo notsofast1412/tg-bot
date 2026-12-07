@@ -1,0 +1,24 @@
+name: Publish PaintWatch 0.4.25 Windows test archive
+on:
+  push:
+    branches: [delivery/paintwatch-0.4.25-windows]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download the verified build and attach it to its prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          file=PaintWatch-0.4.25-Windows-x64.zip
+          gh api "repos/$GH_REPO/actions/artifacts/16050491091/zip" > "$file"
+          echo "973ae0089cfc5e65be7af92fe3dc5bb1b9fe3508a3f29f2b850467ae48f4ba86  $file" | sha256sum -c -
+          gh release create paintwatch-0.4.25-test "$file" \
+            --target 50b8ae912e748f918041af54d3a7e1e9daf8172b \
+            --prerelease --latest=false --title 'PaintWatch 0.4.25 для Windows x64 — тестовая сборка' \
+            --notes 'WB и Ozon делят общий лимит проверок Chrome. При капче свободные вкладки доступны второй площадке. В Telegram кнопка «📋 События» показывает ошибки WB и Ozon отдельно, /status показывает активные проверки по площадкам. Для обновления завершите PaintWatch через «Выход», распакуйте архив и обновите расширение из папки extension. Под прежней учётной записью Windows база и настройки сохраняются.'
