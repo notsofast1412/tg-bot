@@ -1,4 +1,4 @@
-## PaintWatch 0.4.25
+## PaintWatch 0.4.26
 
 Завершите PaintWatch через «Выход». Распакуйте архив, запустите PaintWatch.exe под прежним пользователем Windows и откройте настройки. Приложение использует существующую базу в `%LOCALAPPDATA%\PaintWatch`.
 

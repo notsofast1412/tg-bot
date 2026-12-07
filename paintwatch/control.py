@@ -1,5 +1,6 @@
 """Private Telegram commands and grouped operational alerts for the configured owner."""
 
+from collections import Counter
 import asyncio
 import hashlib
 import re
@@ -174,6 +175,10 @@ class TelegramControl:
             return HELP
         if command == "/status":
             products = self.store.products()
+            card_errors = Counter(
+                p["market"] for p in products if p["enabled"] and p["issue"]
+            )
+            service_errors = len(self.service_problems())
             status = self.bridge.status() if self.bridge else {"active": 0, "due": 0}
             performance = status.get("performance", {})
             average = performance.get("average_seconds")
@@ -202,7 +207,7 @@ class TelegramControl:
                 f"Разовый обход: осталось {status.get('manual', 0)}\n"
                 f"Интервал: {self.store.interval()} с (0 = непрерывно)\n"
                 f"Параллельно: {self.store.parallelism()}, лимит: {self.store.check_timeout()} с\n"
-                f"Проблем: {len(self.problems())}{speed}"
+                f"Проблем: {sum(card_errors.values()) + service_errors} · WB: {card_errors['wb']} · Ozon: {card_errors['ozon']} · Служебные: {service_errors}{speed}"
             )
         if command in ("/run", "/stop"):
             if command == "/stop":
