@@ -180,6 +180,54 @@ class BridgeTests(unittest.TestCase):
         self.assertIsNone(self.store.products()[0]["price"])
         self.assertEqual(self.store.queue(), [])
 
+    def test_both_markets_share_limit_then_healthy_market_takes_released_slots(self):
+        self.store.configure({"parallelism": 5})
+        for market in ("ozon", "wb"):
+            self.store.add(
+                [parse_ref(str(i), market) for i in range(1, 20)], "", "#arton"
+            )
+        for blocked, healthy in (("ozon", "wb"), ("wb", "ozon")):
+            with self.subTest(blocked=blocked):
+                jobs = [self.bridge.job(slot=i) for i in range(5)]
+                counts = self.bridge.status()["active_by_market"]
+                self.assertEqual(sorted(counts.values()), [2, 3])
+                self.assertIsNone(self.bridge.job("other", 0))
+                for slot, job in enumerate(jobs):
+                    if job["market"] == blocked:
+                        self.bridge.result({**job, "error": "Капча", "code": "access"})
+                        jobs[slot] = self.bridge.job(slot=slot)
+                        self.assertEqual(jobs[slot]["market"], healthy)
+                self.assertEqual(self.bridge.status()["active_by_market"][healthy], 5)
+                self.assertEqual(self.bridge.status()["paused_markets"], [blocked])
+                self.assertIsNone(self.bridge.job("other", 0))
+                for job in jobs:
+                    self.bridge.result(
+                        {**self.visible(job), "price_kind": job["price_kind"]}
+                    )
+                self.store.cooldown(blocked, 0, "")
+
+    def test_one_slot_alternates_and_uses_available_market_during_manual_scan(self):
+        self.store.configure({"monitoring": 0, "parallelism": 1})
+        for market in ("wb", "ozon"):
+            self.store.add(
+                [parse_ref(str(i), market) for i in range(1, 5)], "", "#arton"
+            )
+        self.store.request_scan()
+        seen = []
+        for _ in range(4):
+            job = self.bridge.job()
+            seen.append(job["market"])
+            self.bridge.result({**self.visible(job), "price_kind": job["price_kind"]})
+        self.assertEqual(seen[::2], ["wb", "wb"])
+        self.assertEqual(seen[1::2], ["ozon", "ozon"])
+        self.store.cooldown("wb", int(time.time()) + 1000, "access")
+        while job := self.bridge.job():
+            self.assertEqual(job["market"], "ozon")
+            self.bridge.result(self.visible(job))
+        self.assertEqual(self.bridge.status()["manual"], 2)
+        self.store.cooldown("wb", 0, "")
+        self.assertEqual(self.bridge.job()["market"], "wb")
+
     def test_access_pause_and_stopped_monitoring(self):
         job = self.bridge.job()
         self.bridge.result(

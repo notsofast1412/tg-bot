@@ -229,6 +229,23 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
                 "UPDATE products SET issue='Нет цены', failures=1, status='Ошибка'"
             )
 
+    async def test_events_button_reports_market_totals_and_examples_independently(self):
+        self.seed_card_errors(12)
+        self.store.add([parse_ref("23", "wb")], "WB краска", "#arton")
+        pid = self.store.products()[0]["id"]
+        self.store.failure(pid, PriceError("Ошибка WB"), 0)
+        self.api.call.return_value = [self.update(1, "📋 События")]
+        await self.control.poll(self.api, "fixture")
+        report = self.api.send.call_args.args[1]
+        self.assertEqual(report, self.control.execute("/errors"))
+        wb, ozon = report.split("\n\n")
+        self.assertIn("WB · карточек с ошибками: 1", wb)
+        self.assertIn("Ошибка WB", wb)
+        self.assertIn("Ozon · карточек с ошибками: 12", ozon)
+        self.assertEqual(ozon.count("Нет цены"), 4)
+        self.store.enable(pid, False)
+        self.assertIn("WB · карточек с ошибками: 0", self.control.execute("/events"))
+
     async def test_alerts_start_at_200_and_survive_restart_without_periodic_repeats(
         self,
     ):

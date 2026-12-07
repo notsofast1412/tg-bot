@@ -24,6 +24,7 @@ class BrowserBridge:
         self.last_seen = None
         self.started = time.time()
         self.recent = deque(maxlen=4096)
+        self.last_market = None
 
     def touch(self):
         with self.seen_lock:
@@ -37,6 +38,18 @@ class BrowserBridge:
         created = job.get("created_at")
         duration = max(0, now - created) if type(created) in (int, float) else None
         self.recent.append((now, successful, duration))
+
+    @staticmethod
+    def active_by_market(db, now):
+        counts = {"wb": 0, "ozon": 0}
+        counts.update(
+            db.execute(
+                "SELECT p.market, COUNT(*) FROM check_jobs j "
+                "JOIN products p ON p.id=j.product_id WHERE j.expires>? GROUP BY p.market",
+                (now,),
+            )
+        )
+        return counts
 
     def status(self):
         now = int(time.time())
@@ -52,9 +65,8 @@ class BrowserBridge:
             )
             capacity = max(1, min(32, int(settings["parallelism"])))
             monitoring = settings["monitoring"] == "1"
-            active = db.execute(
-                "SELECT COUNT(*) FROM check_jobs WHERE expires>?", (now,)
-            ).fetchone()[0]
+            by_market = self.active_by_market(db, now)
+            active = sum(by_market.values())
             manual = db.execute("SELECT COUNT(*) FROM manual_checks").fetchone()[0]
             due = db.execute(
                 "SELECT COUNT(*) FROM products WHERE enabled=1 AND next_check<=? AND id NOT IN (SELECT product_id FROM check_jobs)",
@@ -90,6 +102,10 @@ class BrowserBridge:
             "manual": manual,
             "parallelism": capacity,
             "active": active,
+            "active_by_market": by_market,
+            "paused_markets": [
+                m for m in by_market if int(settings[f"cooldown_{m}"]) > now
+            ],
             "due": due,
             "ready": ready if active < capacity else 0,
             "performance": {
@@ -149,21 +165,26 @@ class BrowserBridge:
             monitoring = settings["monitoring"] == "1"
             capacity = max(1, min(32, int(settings["parallelism"])))
             cooldowns = {m: int(settings[f"cooldown_{m}"]) for m in ("wb", "ozon")}
+            by_market = self.active_by_market(db, now)
             if (
                 slot >= capacity
-                or db.execute("SELECT COUNT(*) FROM check_jobs").fetchone()[0]
-                >= capacity
+                or sum(by_market.values()) >= capacity
                 or db.execute(
                     "SELECT 1 FROM check_jobs WHERE client=? AND slot=?",
                     (client, slot),
                 ).fetchone()
             ):
                 return None
+            # An empty or paused market reserves no slots. Alternate equal loads,
+            # including the single-slot case after the previous check finishes.
+            preferred = min(
+                by_market, key=lambda m: (by_market[m], m == self.last_market)
+            )
             p = db.execute(
                 "SELECT * FROM products WHERE enabled=1 AND ((? AND next_check<=?) OR id IN (SELECT product_id FROM manual_checks)) "
                 "AND id NOT IN (SELECT product_id FROM check_jobs) "
                 "AND ((market='ozon' AND ?<=?) OR (market='wb' AND ?<=?)) "
-                "ORDER BY (id IN (SELECT product_id FROM manual_checks WHERE request LIKE 'single:%')) DESC,(id IN (SELECT product_id FROM manual_checks)) DESC,next_check,COALESCE((SELECT MAX(id) FROM checks WHERE product_id=products.id),0),id LIMIT 1",
+                "ORDER BY (id IN (SELECT product_id FROM manual_checks WHERE request LIKE 'single:%')) DESC, (market=?) DESC, (id IN (SELECT product_id FROM manual_checks)) DESC,next_check,COALESCE((SELECT MAX(id) FROM checks WHERE product_id=products.id),0),id LIMIT 1",
                 (
                     int(monitoring),
                     now,
@@ -171,6 +192,7 @@ class BrowserBridge:
                     now,
                     cooldowns["wb"],
                     now,
+                    preferred,
                 ),
             ).fetchone()
             if not p:
@@ -205,6 +227,7 @@ class BrowserBridge:
                     p["id"],
                 ),
             )
+            self.last_market = p["market"]
             return job
 
     def result(self, payload):

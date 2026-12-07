@@ -64,9 +64,21 @@ async function ready(tab) {
   try { return await bounded(chrome.tabs.sendMessage(tab, {type: 'paintwatch.ready'}), 300); }
   catch { return null; }
 }
+function challengeRedirect(url, productUrl) {
+  try {
+    const page = new URL(url);
+    return page.origin === new URL(productUrl).origin &&
+      /^\/(?:__wbaas\/challenges\/antibot|captcha)(?:\/|$)/i.test(page.pathname);
+  } catch { return false; }
+}
 async function waitForDocument(tab, job, deadline, previousDocument = '') {
   while (Date.now() < deadline) {
     const state = await ready(tab);
+    // Challenge pages outside the product path have no PaintWatch content script.
+    const url = state?.url || (await chrome.tabs.get(tab)).url;
+    if (challengeRedirect(url, job.url)) {
+      throw Object.assign(new Error('Площадка требует ручную проверку в обычном браузере'), {code: 'access'});
+    }
     if (state?.documentId && state.documentId !== previousDocument) {
       try {
         const ref = PaintWatchExtract.ref(state.url);
@@ -103,7 +115,7 @@ async function closeOwned(owned, key, force = false) {
       same = actual.market === expected.market && actual.article === expected.article && actual.variant === expected.variant;
     } catch { /* Repurposed by the user. */ }
   }
-  if (tab && (same || force)) {
+  if (tab && (same || force || challengeRedirect(url, owned.url))) {
     try { await chrome.tabs.remove(owned.id); }
     catch { return; } // Keep ownership so the next cleanup can retry.
   }
@@ -232,7 +244,7 @@ async function runSlot(slot, client) {
     return true;
   } catch (e) {
     if (job) {
-      try { await api('/v1/result', {id: job.id, lease: job.lease, url: job.url, error: e.message || 'Не удалось прочитать карточку'}); }
+      try { await api('/v1/result', {id: job.id, lease: job.lease, url: job.url, code: e.code === 'access' ? 'access' : 'unavailable', error: e.message || 'Не удалось прочитать карточку'}); }
       catch { /* The persisted lease recovers a lost result after expiry. */ }
     }
     await showStatus(e.message || 'Нет связи с PaintWatch. Проверьте, что приложение запущено');

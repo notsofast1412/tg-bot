@@ -545,3 +545,18 @@ test('upgrade replaces the old ten-minute deadline and preserves the new deadlin
   await e.context.tick();
   assert.equal(e.local.cleanupNextAt, clock.now + 30 * 60000);
 });
+
+test('a same-site captcha redirect pauses that market and releases its tab', async () => {
+  const e = environment();
+  const tabs = e.context.chrome.tabs;
+  const update = tabs.update;
+  tabs.update = (id, options) => update(id, {url: 'https://www.ozon.ru/captcha/?from=card'});
+  tabs.sendMessage = async () => { throw new Error('No content script'); };
+  await e.context.tick(); await e.settle();
+  const sent = e.calls.find(c => c.url.endsWith('/result')).body;
+  assert.equal(sent.code, 'access');
+  assert.equal(sent.url, 'https://www.ozon.ru/product/1/');
+  assert.equal(e.closed.length, 1);
+  assert.equal(e.context.challengeRedirect('https://elsewhere.example/captcha/', sent.url), false);
+  assert.equal(e.context.challengeRedirect('https://www.ozon.ru/product/2/?q=captcha', sent.url), false);
+});

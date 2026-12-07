@@ -22,6 +22,7 @@ BUTTONS = {
     "➕ Добавить товар": "/add",
     "➕ Добавить тег": "/tag",
     "🗑 Удалить товар": "/delete",
+    "📋 События": "/events",
     "❓ Помощь": "/help",
 }
 KEYBOARD = {
@@ -33,7 +34,7 @@ KEYBOARD = {
     "is_persistent": True,
     "input_field_placeholder": "Выберите действие или введите команду",
 }
-MENU_VERSION = "0.4.11"
+MENU_VERSION = "0.4.25"
 COMMANDS = [
     {"command": command, "description": description}
     for command, description in (
@@ -55,6 +56,7 @@ COMMANDS = [
         ("parallel", "Число параллельных проверок"),
         ("check", "Запросить проверку по интервалу"),
         ("verified", "Повторить после ручной проверки доступа"),
+        ("events", "События и ошибки по площадкам"),
         ("errors", "Текущие проблемы"),
         ("tagall", "Упомянуть участников настроенной группы"),
         ("tagall_status", "Состояние упоминаний в группе"),
@@ -84,7 +86,7 @@ HELP = """PaintWatch — управление
 /interval СЕКУНДЫ — интервал, 0 = непрерывный обход
 /parallel ЧИСЛО — 1–32 одновременные проверки
 /threshold ID РУБЛИ — индивидуальный порог
-/errors — последние проблемы
+/events или /errors — ошибки карточек отдельно по WB и Ozon
 /tagall — упомянуть известных участников по username или ID
 /tagall_status /tagall_cancel — состояние / остановка упоминаний
 В группе /tagall доступна админам; /here добавляет участника в список.
@@ -117,7 +119,10 @@ class TelegramControl:
         return int(value) if value.isdigit() and int(value) > 0 else None
 
     def problems(self):
-        issues = self.store.card_issues()
+        return self.store.card_issues() + self.service_problems()
+
+    def service_problems(self):
+        issues = []
         if (
             self.store.setting("monitoring", "0") == "1"
             or (self.bridge and self.bridge.status()["manual"])
@@ -181,10 +186,18 @@ class TelegramControl:
                 if performance
                 else ""
             )
+            markets = status.get("active_by_market", {})
+            distribution = (
+                f" · WB {markets['wb']}, Ozon {markets['ozon']}" if markets else ""
+            )
+            pauses = ", ".join(
+                "WB" if m == "wb" else "Ozon" for m in status.get("paused_markets", [])
+            )
+            pause_line = f"Пауза площадки: {pauses}\n" if pauses else ""
             return (
                 f"Мониторинг: {'включён' if self.store.setting('monitoring', '0') == '1' else 'остановлен'}\n"
                 f"Товаров: {len(products)}, включено: {sum(p['enabled'] for p in products)}\n"
-                f"Проверяется: {status['active']}, ожидают: {status['due']}\n"
+                f"Проверяется: {status['active']}{distribution}, ожидают: {status['due']}\n{pause_line}"
                 f"Готовы к выдаче сейчас: {status.get('ready', 0)}\n"
                 f"Разовый обход: осталось {status.get('manual', 0)}\n"
                 f"Интервал: {self.store.interval()} с (0 = непрерывно)\n"
@@ -236,13 +249,21 @@ class TelegramControl:
                     for p in rows
                 )
             )
-        if command == "/errors":
-            issues = self.problems()
-            return (
-                "Проблем не обнаружено"
-                if not issues
-                else f"Проблем: {len(issues)}\n" + "\n".join(issues[:10])
-            )
+        if command in ("/errors", "/events"):
+            sections = []
+            for market, label in (("wb", "WB"), ("ozon", "Ozon")):
+                issues = self.store.card_issues(market=market)
+                sections.append(
+                    "\n".join(
+                        [f"{label} · карточек с ошибками: {len(issues)}", *issues[:4]]
+                    )
+                )
+            other = self.service_problems()
+            if other:
+                sections.append(
+                    "\n".join([f"Служебные проблемы: {len(other)}", *other[:3]])
+                )
+            return "\n\n".join(sections)
         if command == "/interval" and len(args) == 1:
             interval = int(args[0])
             if not 0 <= interval <= 2**63 - 1 - int(time.time()):
