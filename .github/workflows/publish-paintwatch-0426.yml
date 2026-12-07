@@ -1,0 +1,24 @@
+name: Publish PaintWatch 0.4.26 Windows test archive
+on:
+  push:
+    branches: [delivery/paintwatch-0.4.26-windows]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download the verified build and attach it to its prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          file=PaintWatch-0.4.26-Windows-x64.zip
+          gh api "repos/$GH_REPO/actions/artifacts/16053307982/zip" > "$file"
+          echo "4b1b62ee1756efbc946011149e78dd1e395f29b5d215ddde53ce48d0548b84b6  $file" | sha256sum -c -
+          gh release create paintwatch-0.4.26-test "$file" \
+            --target 2ca6502d1747facecb83a04d88d992ceee33c7cd \
+            --prerelease --latest=false --title 'PaintWatch 0.4.26 для Windows x64 — тестовая сборка' \
+            --notes 'Кнопка «📊 Статус» и команда /status показывают общее число проблем, ошибки карточек WB и Ozon и служебные проблемы. Чтобы обновить с 0.4.25, завершите PaintWatch через «Выход» и распакуйте архив в прежнюю папку. База хранится отдельно, расширение остаётся версии 0.4.25.'
