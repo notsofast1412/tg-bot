@@ -28,6 +28,7 @@ function environment({ready, monitoring = true, existing, count = 1, parallelism
       return {ok: true, json: async () => data};
     },
     chrome: {
+      windows: {getLastFocused: async () => ({id: 1})},
       storage: {local: storage(local), session: storage(session)},
       alarms: {onAlarm: listener, create() {}},
       runtime: {getManifest: () => ({version: '0.4.8'}), getURL: name => `chrome-extension://paintwatch/${name}`, onInstalled: listener, onStartup: listener, onMessage: {addListener: fn => { onMessage = fn; }}},
@@ -43,15 +44,15 @@ function environment({ready, monitoring = true, existing, count = 1, parallelism
         // status intentionally stays loading: images must not hold up price collection.
         get: async id => {
           if (!tabs.has(id)) throw new Error('No tab');
-          return {...tabs.get(id), status: 'loading'};
+          return {windowId: 1, ...tabs.get(id), status: 'loading'};
         },
-        query: async () => [...tabs.values()],
+        query: async query => [...tabs.values()].filter(tab => query.windowId === undefined || (tab.windowId ?? 1) === query.windowId),
         create: async options => {
-          const id = nextTabId++, tab = {id, url: options.url};
+          const id = nextTabId++, tab = {id, windowId: options.windowId ?? 1, url: options.url};
           tabs.set(id, tab); documents.set(id, `doc${id}`); created.push(options); return tab;
         },
         remove: async id => { closed.push(id); tabs.delete(id); },
-        update: async (id, options) => { changed.push([id, options]); tabs.set(id, {id, url: options.url}); documents.set(id, 'new-document'); },
+        update: async (id, options) => { changed.push([id, options]); tabs.set(id, {...tabs.get(id), url: options.url}); documents.set(id, 'new-document'); },
         reload: async id => { changed.push([id]); documents.set(id, 'new-document'); },
         sendMessage: async (id, message) => {
           if (message.type === 'paintwatch.ready') {
@@ -76,12 +77,12 @@ function environment({ready, monitoring = true, existing, count = 1, parallelism
 test('background sends a leased result before images finish loading', async () => {
   const e = environment();
   await e.context.tick(); await e.settle();
-  assert.equal(e.created.length, 1);
+  assert.equal(e.created.filter(t => t.url !== keeperUrl).length, 1);
   assert.equal(e.created[0].active, false);
   const sent = e.calls.find(c => c.url.endsWith('/result')).body;
   assert.equal(sent.id, 1); assert.equal(sent.lease, 'lease0'); assert.equal(sent.price, 35000);
   assert.equal(e.closed.length, 1);
-  assert.equal(e.tabs.size, 0);
+  assert.deepEqual([...e.tabs.values()].map(t => t.url), [keeperUrl]);
   assert.equal(e.session.check_tab_0, undefined);
   const claim = e.calls.find(c => c.url.endsWith('/next')).body;
   assert.equal(claim.protocol, 2); assert.equal(claim.slot, 0); assert.ok(claim.client);
@@ -95,15 +96,15 @@ test('paused desktop does not navigate or ask for a new job', async () => {
 test('a tab repurposed by the user is not reloaded or replaced', async () => {
   const e = environment({existing: 'https://example.com/'});
   await e.context.tick(); await e.settle();
-  assert.equal(e.created.length, 1); assert.ok(!e.changed.some(([id]) => id === 1));
+  assert.equal(e.created.filter(t => t.url !== keeperUrl).length, 1); assert.ok(!e.changed.some(([id]) => id === 1));
   assert.ok(e.tabs.has(1)); assert.ok(!e.closed.includes(1));
 });
 test('old checker tabs are cleaned on upgrade and new temporary tabs close after reading', async () => {
   const e = environment({existing: 'https://www.ozon.ru/product/1/', stale: true});
   await e.context.tick(); await e.settle();
-  assert.equal(e.created.length, 1); assert.ok(!e.changed.some(([id]) => id === 1));
+  assert.equal(e.created.filter(t => t.url !== keeperUrl).length, 1); assert.ok(!e.changed.some(([id]) => id === 1));
   assert.equal(e.closed.length, 2);
-  assert.equal(e.tabs.size, 0);
+  assert.deepEqual([...e.tabs.values()].map(t => t.url), [keeperUrl]);
   assert.equal(e.calls.filter(c => c.url.endsWith('/result')).length, 1);
 });
 test('four cards really overlap and a free slot refills while three remain blocked', async () => {
@@ -111,7 +112,7 @@ test('four cards really overlap and a free slot refills while three remain block
   await e.context.tick();
   for (let n = 0; e.pending.length < 4 && n < 100; n++) await sleep(2);
   assert.equal(e.pending.length, 4);
-  assert.equal(e.created.length, 4);
+  assert.equal(e.created.length, 5);
   await Promise.all([e.context.tick(), e.context.tick()]);
   assert.equal(e.calls.filter(c => c.url.endsWith('/next')).length, 4);
   e.pending.shift()();
@@ -121,9 +122,9 @@ test('four cards really overlap and a free slot refills while three remain block
   assert.equal(e.pending.length, 4);
   assert.equal(e.calls.filter(c => c.url.endsWith('/next')).length, 5);
   // The finished card is closed before its slot opens another one.
-  assert.equal(e.created.length, 5);
+  assert.equal(e.created.length, 6);
   assert.equal(e.closed.length, 1);
-  assert.equal(e.tabs.size, 4);
+  assert.equal(e.tabs.size, 5);
   for (const release of e.pending.splice(0)) release();
   await e.settle();
 });
@@ -136,7 +137,7 @@ test('a hung card is bounded by its timeout and reports its lease only once', as
   assert.equal(results[0].body.lease, 'lease0');
   assert.match(results[0].body.error, /Время проверки/);
   assert.equal(e.closed.length, 1);
-  assert.equal(e.tabs.size, 0);
+  assert.deepEqual([...e.tabs.values()].map(t => t.url), [keeperUrl]);
   for (const release of e.pending.splice(0)) release();
   await sleep(2);
   assert.equal(e.calls.filter(c => c.url.endsWith('/result')).length, 1);
@@ -154,7 +155,7 @@ test('a checker tab navigated to another page by the user is left open', async (
   const e = environment({hold: true});
   await e.context.tick();
   for (let n = 0; e.pending.length < 1 && n < 100; n++) await sleep(2);
-  const [id] = e.tabs.keys();
+  const {id} = [...e.tabs.values()].find(t => t.url !== keeperUrl);
   e.tabs.set(id, {id, url: 'https://example.com/'});
   e.pending.shift()();
   await e.settle();
@@ -165,13 +166,13 @@ test('a checker tab navigated to another page by the user is left open', async (
 test('the popup can reopen a closed card as a normal tab for manual checking', async () => {
   const e = environment();
   await e.context.tick(); await e.settle();
-  assert.equal(e.tabs.size, 0);
+  assert.deepEqual([...e.tabs.values()].map(t => t.url), [keeperUrl]);
   await e.message({type: 'paintwatch.open'}); await sleep(2);
-  assert.equal(e.tabs.size, 1);
+  assert.equal(e.tabs.size, 2);
   assert.equal(e.created.at(-1).active, true);
   assert.equal(e.created.at(-1).url, 'https://www.ozon.ru/product/1/');
   await e.context.tick(); await e.settle();
-  assert.equal(e.tabs.size, 1);
+  assert.equal(e.tabs.size, 2);
 });
 
 test('desktop fetch failure explains the loopback connection and does not expose raw browser text', async () => {
@@ -197,7 +198,7 @@ test('a sold-out Ozon search redirect reports availability and closes the same o
   await e.context.tick(); await e.settle();
   const sent = e.calls.find(c => c.url.endsWith('/result')).body;
   assert.equal(sent.kind, 'sold_out'); assert.equal(sent.price, undefined); assert.equal(sent.error, undefined);
-  assert.equal(e.created.length, 1); assert.equal(e.closed.length, 1); assert.equal(e.tabs.size, 0);
+  assert.equal(e.created.filter(t => t.url !== keeperUrl).length, 1); assert.equal(e.closed.length, 1); assert.deepEqual([...e.tabs.values()].map(t => t.url), [keeperUrl]);
   assert.match(e.local.status, /товар закончился/);
 });
 test('a redirect during collection is retried only in the new document for the original SKU', async () => {
@@ -218,7 +219,7 @@ test('a redirect during collection is retried only in the new document for the o
     return {kind: 'sold_out', availability: 'out_of_stock', evidence: 'ozon_sold_out_search', url: e.tabs.get(id).url};
   };
   await e.context.tick(); await e.settle();
-  assert.equal(attempts, 2); assert.equal(e.created.length, 1);
+  assert.equal(attempts, 2); assert.equal(e.created.filter(t => t.url !== keeperUrl).length, 1);
   assert.equal(e.calls.filter(c => c.url.endsWith('/result')).length, 1);
   assert.equal(e.calls.find(c => c.url.endsWith('/result')).body.kind, 'sold_out');
   assert.equal(e.closed.length, 1);
@@ -270,7 +271,7 @@ test('a reused user tab loses its media rule and remains open', async () => {
   const e = environment({hold: true});
   await e.context.tick(); await flush();
   assert.equal(e.pending.length, 1); assert.equal(e.rules.size, 1);
-  const [id] = e.tabs.keys();
+  const {id} = [...e.tabs.values()].find(t => t.url !== keeperUrl);
   e.tabs.set(id, {id, url: 'https://example.com/'});
   e.pending.shift()(); await e.settle();
   assert.equal(e.rules.size, 0); assert.ok(e.tabs.has(id)); assert.equal(e.closed.length, 0);
@@ -293,14 +294,14 @@ test('late rule installation after timeout cannot overwrite the next slot owner 
   assert.equal(e.closed.length, 1);
   await e.context.tick(); await flush();
   assert.equal(e.pending.length, 1);
-  const [activeId] = e.tabs.keys();
+  const activeId = [...e.tabs.values()].find(t => t.url !== keeperUrl).id;
   const activeRule = [...e.rules.values()][0].id;
   release(); await flush();
   assert.equal(e.rules.size, 1); assert.ok(e.rules.has(activeRule));
   assert.equal(e.session[`check_tab_${activeId}`].id, activeId);
   assert.ok(e.tabs.has(activeId));
   e.pending.shift()(); await e.settle();
-  assert.equal(e.rules.size, 0); assert.equal(e.tabs.size, 0);
+  assert.equal(e.rules.size, 0); assert.deepEqual([...e.tabs.values()].map(t => t.url), [keeperUrl]);
 });
 test('no next-job requests are sent when the desktop reports no eligible work', async () => {
   const e = environment();
@@ -347,7 +348,7 @@ test('cleanup drains existing checks without claiming more jobs and resumes afte
   e.local.cleanupNextAt = clock.now;
   for (let n = 0; n < 3; n++) await e.context.tick();
   assert.equal(e.calls.filter(call => call.url.endsWith('/next')).length, 2);
-  assert.equal(e.closed.length, 0); assert.equal(e.tabs.size, 4);
+  assert.equal(e.closed.length, 0); assert.equal(e.tabs.size, 5);
   assert.match(e.local.status, /проверки приостановлены/);
   const resultCountsAtRemoval = [], remove = e.context.chrome.tabs.remove;
   e.context.chrome.tabs.remove = async id => {
@@ -505,10 +506,10 @@ test('a delayed tab creation after the sweep is closed even with an unavailable 
 test('checker cleanup also recognizes the pending product URL before navigation completes', async () => {
   const e = environment({hold: true});
   await e.context.tick(); await flush();
-  const [id] = e.tabs.keys();
+  const {id} = [...e.tabs.values()].find(t => t.url !== keeperUrl);
   e.tabs.set(id, {id, url: '', pendingUrl: 'https://www.ozon.ru/product/1/'});
   e.pending.shift()(); await e.settle();
-  assert.equal(e.tabs.size, 0); assert.deepEqual(e.closed, [id]);
+  assert.deepEqual([...e.tabs.values()].map(t => t.url), [keeperUrl]); assert.deepEqual(e.closed, [id]);
 });
 
 test('a single ready job uses the next free slot even when slot zero is busy', async () => {
@@ -530,9 +531,9 @@ test('media blocking is active before product navigation and failed setup closes
     };
     if (fail) e.context.chrome.declarativeNetRequest.updateSessionRules = async () => { throw Error('rule failure'); };
     await e.context.tick(); await e.settle();
-    assert.match(e.created[0].url, /idle.html#check-/);
+    assert.match(e.created[1].url, /idle.html#check-/);
     assert.equal(e.changed.length, fail ? 0 : 1);
-    assert.equal(e.tabs.size, 0);
+    assert.deepEqual([...e.tabs.values()].map(t => t.url), [keeperUrl]);
     assert.equal(e.rules.size, 0);
     const result = e.calls.find(c => c.url.endsWith('/result')).body;
     assert.equal(fail ? result.error : result.kind, fail ? 'rule failure' : 'visible');
@@ -559,4 +560,38 @@ test('a same-site captcha redirect pauses that market and releases its tab', asy
   assert.equal(e.closed.length, 1);
   assert.equal(e.context.challengeRedirect('https://elsewhere.example/captcha/', sent.url), false);
   assert.equal(e.context.challengeRedirect('https://www.ozon.ru/product/2/?q=captcha', sent.url), false);
+});
+
+test('parallel completions restore one keeper in the original window after it is closed', async () => {
+  const e = environment({parallelism: 4, count: 4, hold: true, local: {autoCleanup: false}});
+  e.tabs.set(100, {id: 100, windowId: 2, url: keeperUrl});
+  await e.context.tick(); await flush();
+  assert.equal(e.pending.length, 4);
+  const original = [...e.tabs.values()].find(t => t.windowId === 1 && t.url === keeperUrl);
+  await e.context.chrome.tabs.remove(original.id);
+  const remove = e.context.chrome.tabs.remove;
+  e.context.chrome.tabs.remove = async id => {
+    assert.ok([...e.tabs.values()].some(t => t.windowId === 1 && t.url === keeperUrl));
+    await remove(id);
+  };
+  for (const finish of e.pending.splice(0)) finish();
+  await e.settle();
+  assert.equal(e.calls.filter(c => c.url.endsWith('/result')).length, 4);
+  assert.deepEqual([...e.tabs.values()].map(t => [t.windowId, t.url]), [[2, keeperUrl], [1, keeperUrl]]);
+});
+
+test('if Chrome cannot restore a keeper, retain ownership and retry the close', async () => {
+  const e = environment({count: 0});
+  e.session.check_tab_90 = {id: 90, url: 'https://www.ozon.ru/product/1/'};
+  e.tabs.set(90, {id: 90, windowId: 1, url: e.session.check_tab_90.url});
+  const create = e.context.chrome.tabs.create;
+  e.context.chrome.tabs.create = async () => { throw Error('window busy'); };
+  await e.context.cleanupTabs();
+  assert.equal(e.closed.length, 0);
+  assert.ok(e.session.check_tab_90);
+  e.context.chrome.tabs.create = create;
+  await e.context.cleanupTabs();
+  assert.deepEqual(e.closed, [90]);
+  assert.equal(e.session.check_tab_90, undefined);
+  assert.deepEqual([...e.tabs.values()].map(t => t.url), [keeperUrl]);
 });

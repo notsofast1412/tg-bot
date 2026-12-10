@@ -3,6 +3,7 @@ const BASE = 'http://127.0.0.1:18765';
 const CLEANUP_INTERVAL = 30 * 60 * 1000;
 const active = new Map();
 const liveTabs = new Map();
+const keeperRequests = new Map();
 let cleaning = false, cleanupEpoch = 0;
 let cleanedLegacy = false;
 let cleanedRules = false;
@@ -102,6 +103,20 @@ async function collectTab(tab, documentId, job, deadline) {
   }
   throw new Error('Время проверки истекло');
 }
+// A check tab (idle.html#check-...) is temporary. Only the plain idle page
+// can anchor its window. Concurrent completions must share keeper creation.
+function ensureKeeper(windowId) {
+  if (!Number.isInteger(windowId) || windowId < 0) throw new Error('Нет открытого окна Chrome');
+  if (keeperRequests.has(windowId)) return keeperRequests.get(windowId);
+  const url = chrome.runtime.getURL('idle.html');
+  const request = (async () => {
+    const tabs = await chrome.tabs.query({windowId});
+    const existing = tabs.find(tab => (tab.pendingUrl || tab.url) === url);
+    return existing || await chrome.tabs.create({windowId, url, active: false});
+  })().finally(() => keeperRequests.delete(windowId));
+  keeperRequests.set(windowId, request);
+  return request;
+}
 async function closeOwned(owned, key, force = false) {
   const rulesCleared = await clearMedia(owned);
   let tab;
@@ -116,7 +131,10 @@ async function closeOwned(owned, key, force = false) {
     } catch { /* Repurposed by the user. */ }
   }
   if (tab && (same || force || challengeRedirect(url, owned.url))) {
-    try { await chrome.tabs.remove(owned.id); }
+    try {
+      const keeper = await ensureKeeper(tab.windowId);
+      if (keeper.id !== owned.id) await chrome.tabs.remove(owned.id);
+    }
     catch { return; } // Keep ownership so the next cleanup can retry.
   }
   if (key && rulesCleared) await chrome.storage.session.remove(key);
@@ -165,10 +183,9 @@ async function cleanupBrowser(config) {
     const status = await api('/v1/status');
     if (active.size || status.active > 0) return true;
     cleanupEpoch++;
-    const keeperUrl = chrome.runtime.getURL('idle.html');
+    const window = await chrome.windows.getLastFocused({windowTypes: ['normal']});
+    const keeper = await ensureKeeper(window.id);
     let tabs = await bounded(chrome.tabs.query({}), 1500);
-    let keeper = tabs.find(tab => tab.url === keeperUrl && !tab.pendingUrl);
-    if (!keeper) keeper = await chrome.tabs.create({url: keeperUrl, active: false});
     // Verify a surviving tab before touching the others; never close the last one.
     await bounded(chrome.tabs.get(keeper.id), 1500);
     const others = tabs.filter(tab => tab.id !== keeper.id);
@@ -195,12 +212,12 @@ async function cleanupBrowser(config) {
     return true;
   } finally { cleaning = false; }
 }
-async function openJob(job, slot, deadline) {
+async function openJob(job, slot, deadline, windowId) {
   const epoch = cleanupEpoch;
   const {lightweight} = await chrome.storage.local.get('lightweight');
   if (Date.now() >= deadline || epoch !== cleanupEpoch) throw new Error('Время проверки истекло');
   const stagingUrl = lightweight === false ? null : chrome.runtime.getURL('idle.html') + '#check-' + crypto.randomUUID();
-  const tab = await chrome.tabs.create({url: stagingUrl || job.url, active: false});
+  const tab = await chrome.tabs.create({windowId, url: stagingUrl || job.url, active: false});
   const owned = {id: tab.id, url: job.url, stagingUrl, key: `check_tab_${tab.id}`};
   if (Date.now() >= deadline || epoch !== cleanupEpoch) {
     await closeOwned(owned, undefined, epoch !== cleanupEpoch);
@@ -227,14 +244,14 @@ async function openJob(job, slot, deadline) {
   const navigationDeadline = Math.min(deadline, Date.now() + Math.min(12000, job.timeout_ms * 0.6));
   return waitForDocument(tab.id, job, navigationDeadline);
 }
-async function runSlot(slot, client) {
+async function runSlot(slot, client, windowId) {
   let job;
   try {
     ({job} = await api('/v1/next', {protocol: 2, client, slot}));
     if (!job) return;
     const deadline = Date.now() + job.timeout_ms;
     await showStatus(`Проверяется ${job.market}: ${job.article} · активных слотов: ${active.size}`);
-    const {tab, documentId} = await bounded(openJob(job, slot, deadline), deadline - Date.now());
+    const {tab, documentId} = await bounded(openJob(job, slot, deadline, windowId), deadline - Date.now());
     const result = await bounded(collectTab(tab, documentId, job, deadline), deadline - Date.now());
     if (!result || typeof result !== 'object') throw new Error('Расширение не смогло прочитать страницу');
     await api('/v1/result', {...result, id: job.id, lease: job.lease});
@@ -275,10 +292,13 @@ async function tick() {
     if (!status.monitoring) { await showStatus('Связь есть. Включите мониторинг в PaintWatch'); return; }
     const capacity = Math.min(32, status.parallelism);
     let remaining = Math.min(status.ready ?? capacity, capacity - (status.active ?? 0), capacity - active.size);
+    if (remaining <= 0) return;
+    const window = await chrome.windows.getLastFocused({windowTypes: ['normal']});
+    await ensureKeeper(window.id);
     for (let slot = 0; slot < capacity && remaining > 0; slot++) {
       if (active.has(slot)) continue;
       remaining--;
-      const task = runSlot(slot, client);
+      const task = runSlot(slot, client, window.id);
       active.set(slot, task);
       task.then(refill => { active.delete(slot); if (refill && !cleaning) schedule(0); }, () => { active.delete(slot); });
     }
