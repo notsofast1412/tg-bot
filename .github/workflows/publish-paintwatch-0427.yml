@@ -1,0 +1,24 @@
+name: Publish PaintWatch 0.4.27 Windows test archive
+on:
+  push:
+    branches: [delivery/paintwatch-0.4.27-windows]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download the verified build and attach it to its prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          file=PaintWatch-0.4.27-Windows-x64.zip
+          gh api "repos/$GH_REPO/actions/artifacts/16406024068/zip" > "$file"
+          echo "c8aaffa929e5ed3de85c35e7be1f8a2f136321203703dd7547a59842af36de79  $file" | sha256sum -c -
+          gh release create paintwatch-0.4.27-test "$file" \
+            --target 19db27c3bab94f08bee926026fe070d6fe744f02 \
+            --prerelease --latest=false --title 'PaintWatch 0.4.27 для Windows x64 — тестовая сборка' \
+            --notes 'Расширение сохраняет вкладку-заглушку в окне проверок Chrome при завершении карточек и при очистке раз в 30 минут. Для установки обновите папку extension и перезагрузите расширение в Chrome.'
