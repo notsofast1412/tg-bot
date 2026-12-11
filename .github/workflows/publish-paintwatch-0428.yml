@@ -1,0 +1,24 @@
+name: Publish PaintWatch 0.4.28 Windows test archive
+on:
+  push:
+    branches: [delivery/paintwatch-0.4.28-windows]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download the verified build and attach it to its prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          file=PaintWatch-0.4.28-Windows-x64.zip
+          gh api "repos/$GH_REPO/actions/artifacts/16547612844/zip" > "$file"
+          echo "f26d79ba4984083fc80ec44d59c436e270e3acd6b79e956a8d337c55ebf26370  $file" | sha256sum -c -
+          gh release create paintwatch-0.4.28-test "$file" \
+            --target 9aa8338dee86c2715482d4b824bcbba105d47277 \
+            --prerelease --latest=false --title 'PaintWatch 0.4.28 для Windows x64 — тестовая сборка' \
+            --notes 'Товары WB и Ozon: после подтверждения отсутствия повторная плановая проверка через 12 часов. После возвращения в продажу применяется обычный интервал. Для WB первый алерт при 200 карточках с ошибкой, далее шаг 100, сброс при 50 или ниже. Существующая база обновляется автоматически. Для обновления с версии 0.4.27 достаточно заменить приложение.'
