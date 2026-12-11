@@ -8,7 +8,7 @@ import time
 
 from .domain import CURRENT_PRICE_STATUSES, TAGS, PriceError
 
-CARD_ALERT_THRESHOLDS = {"wb": (50, 25), "ozon": (200, 150)}
+CARD_ALERT_THRESHOLDS = {"wb": (200, 25), "ozon": (200, 150)}
 CARD_ALERT_STEP = 100
 SOLD_OUT_INTERVAL = 12 * 60 * 60
 REPEAT_DROP = 1500  # kopecks; cumulative decrease from the last confirmed notification
