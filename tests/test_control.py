@@ -336,7 +336,7 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
                 )
             await self.control.alert(self.api)
 
-        for count in (50, 150, 199, 200, 201, 299, 300, 399, 400, 26, 200):
+        for count in (50, 150, 199, 200, 201, 299, 300, 399, 400, 51, 200):
             await observe(count)
         messages = [call.args[1] for call in self.api.send.await_args_list]
         self.assertEqual(len(messages), 3)
@@ -350,7 +350,7 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
             if p["market"] == "ozon" and p["article"] == "200"
         )
         self.store.failure(pid, PriceError("Нет цены"), 0)
-        await observe(25)
+        await observe(50)
         self.assertIn(
             "OZON: карточек с ошибками — 200", self.api.send.await_args.args[1]
         )
@@ -359,6 +359,39 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
         await observe(200)
         self.assertEqual(self.api.send.await_count, 5)
         self.assertIn("WB: карточек с ошибками — 200", self.api.send.await_args.args[1])
+
+    async def test_upgrade_rearms_wb_already_at_fifty_and_updates_old_triggers(self):
+        self.store.add([parse_ref(str(n), "wb") for n in range(1, 201)], "", "#arton")
+        with patch.dict("paintwatch.store.CARD_ALERT_THRESHOLDS", {"wb": (50, 25)}):
+            Store(self.temp.name)
+        with self.store.db() as db:
+            db.execute("DELETE FROM settings WHERE key='wb_alert_reset_threshold'")
+            db.execute("UPDATE products SET issue='Сбой WB' WHERE id<=50")
+            db.execute(
+                "INSERT INTO card_error_alerts(owner,market,level) VALUES(123,'wb',250),(123,'ozon',300)"
+            )
+        Store(self.temp.name)
+        with self.store.db() as db:
+            levels = dict(db.execute("SELECT market,level FROM card_error_alerts"))
+            self.assertEqual(levels, {"wb": 0, "ozon": 300})
+            db.execute("UPDATE products SET issue='Сбой WB'")
+        await self.control.alert(self.api)
+        self.api.send.assert_awaited_once()
+        with self.store.db() as db:
+            db.execute("DELETE FROM products WHERE id>51")
+            self.assertEqual(
+                db.execute(
+                    "SELECT level FROM card_error_alerts WHERE market='wb'"
+                ).fetchone()[0],
+                200,
+            )
+            db.execute("DELETE FROM products WHERE id=51")
+            self.assertEqual(
+                db.execute(
+                    "SELECT level FROM card_error_alerts WHERE market='wb'"
+                ).fetchone()[0],
+                0,
+            )
 
     async def test_sold_out_and_delivery_issues_do_not_count_toward_threshold(self):
         self.seed_card_errors(200)

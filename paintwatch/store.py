@@ -8,7 +8,7 @@ import time
 
 from .domain import CURRENT_PRICE_STATUSES, TAGS, PriceError
 
-CARD_ALERT_THRESHOLDS = {"wb": (200, 25), "ozon": (200, 150)}
+CARD_ALERT_THRESHOLDS = {"wb": (200, 50), "ozon": (200, 150)}
 CARD_ALERT_STEP = 100
 SOLD_OUT_INTERVAL = 12 * 60 * 60
 REPEAT_DROP = 1500  # kopecks; cumulative decrease from the last confirmed notification
@@ -135,6 +135,20 @@ class Store:
             db.execute("""CREATE TABLE IF NOT EXISTS card_error_alerts(
                 owner INTEGER NOT NULL, market TEXT NOT NULL, level INTEGER NOT NULL,
                 claim TEXT, retry_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(owner,market))""")
+            # Existing databases have the old WB reset boundary embedded in trigger SQL.
+            wb_reset = CARD_ALERT_THRESHOLDS["wb"][1]
+            if db.execute(
+                "INSERT INTO settings(key,value) VALUES('wb_alert_reset_threshold',?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value<>excluded.value",
+                (str(wb_reset),),
+            ).rowcount:
+                db.execute("DROP TRIGGER IF EXISTS card_alert_wb_reset_update")
+                db.execute("DROP TRIGGER IF EXISTS card_alert_wb_reset_delete")
+                db.execute(
+                    "UPDATE card_error_alerts SET level=0,claim=NULL,retry_at=0 WHERE market='wb' "
+                    "AND NOT EXISTS (SELECT 1 FROM products WHERE market='wb' AND enabled=1 AND issue<>'' LIMIT 1 OFFSET ?)",
+                    (wb_reset,),
+                )
             # Observe recovery even if the count rises again before the next Telegram poll.
             for market, (_, reset) in CARD_ALERT_THRESHOLDS.items():
                 for event, condition in (
