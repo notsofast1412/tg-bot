@@ -10,6 +10,7 @@ from .domain import CURRENT_PRICE_STATUSES, TAGS, PriceError
 
 CARD_ALERT_THRESHOLDS = {"wb": (50, 25), "ozon": (200, 150)}
 CARD_ALERT_STEP = 100
+SOLD_OUT_INTERVAL = 12 * 60 * 60
 REPEAT_DROP = 1500  # kopecks; cumulative decrease from the last confirmed notification
 
 
@@ -165,6 +166,14 @@ class Store:
                 # Earlier versions did not persist the actual price used by sendMessage.
                 # Start quietly at the last known price instead of guessing that price.
                 db.execute("UPDATE products SET alert_price=price WHERE below=1")
+            if db.execute(
+                "INSERT OR IGNORE INTO settings(key,value) VALUES('sold_out_12h_migrated','1')"
+            ).rowcount:
+                db.execute(
+                    "UPDATE products SET next_check=last_success+? "
+                    "WHERE status='Товар закончился' AND last_success IS NOT NULL",
+                    (SOLD_OUT_INTERVAL,),
+                )
             db.execute("PRAGMA user_version=4")
             db.executemany("INSERT OR IGNORE INTO tags VALUES(?,?)", TAGS)
             policy = db.execute(
@@ -455,12 +464,12 @@ class Store:
         with self.db() as db:
             if pid:
                 db.execute(
-                    "UPDATE products SET next_check=COALESCE(last_attempt,0)+? WHERE id=?",
+                    "UPDATE products SET next_check=COALESCE(last_attempt,0)+? WHERE id=? AND status<>'Товар закончился'",
                     (interval, pid),
                 )
             else:
                 db.execute(
-                    "UPDATE products SET next_check=COALESCE(last_attempt,0)+? WHERE enabled=1",
+                    "UPDATE products SET next_check=COALESCE(last_attempt,0)+? WHERE enabled=1 AND status<>'Товар закончился'",
                     (interval,),
                 )
 
@@ -539,7 +548,7 @@ class Store:
                 )
                 db.execute(
                     "UPDATE products SET price=NULL,last_success=?,last_attempt=?,next_check=?,failures=0,status='Товар закончился',issue='',generation=generation+1,below=CASE WHEN alert_price IS NULL THEN NULL ELSE below END WHERE id=?",
-                    (now, now, now + interval, pid),
+                    (now, now, now + SOLD_OUT_INTERVAL, pid),
                 )
                 db.execute(
                     "INSERT INTO checks(product_id,checked_at,ok,reason) VALUES(?,?,1,'Товар закончился')",

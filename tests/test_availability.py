@@ -1,8 +1,7 @@
 import asyncio
 import tempfile
-import time
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from paintwatch.bridge import BrowserBridge
 from paintwatch.control import TelegramControl
@@ -37,6 +36,60 @@ class AvailabilityTests(unittest.TestCase):
         self.store.record(
             self.pid, Snapshot(self.ref, "Краска", None, available=False), 600
         )
+
+    def test_sold_out_schedule_migrates_and_restock_restores_normal_interval(self):
+        wb = parse_ref("969829335", "wb")
+        self.store.add([wb], "Краска", "#arton")
+        start = 2_000_000_000
+        delay = 43200
+        for p in self.store.products():
+            ref = wb if p["market"] == "wb" else self.ref
+            self.store.record(
+                p["id"], Snapshot(ref, "Краска", None, available=False), 0, start
+            )
+            self.assertEqual(self.store.product(p["id"])["next_check"], start + delay)
+        # Previous versions scheduled these rows with the regular monitoring interval.
+        with self.store.db() as db:
+            db.execute("DELETE FROM settings WHERE key='sold_out_12h_migrated'")
+            db.execute("UPDATE products SET next_check=?", (start + 60,))
+        self.store = Store(self.temp.name)
+        self.bridge = BrowserBridge(self.store, "fixture")
+        self.store.configure({"interval": 0})
+        self.store.request_check()
+        self.store.request_check(self.pid)
+        with patch("time.time", return_value=start + delay - 1):
+            self.assertEqual(self.bridge.status()["ready"], 0)
+            self.assertIsNone(self.bridge.job())
+        with patch("time.time", return_value=start + delay):
+            self.assertEqual(self.bridge.status()["ready"], 2)
+            job = self.bridge.job()
+            self.bridge.result(
+                {
+                    **job,
+                    "kind": "sold_out",
+                    "availability": "out_of_stock",
+                    "evidence": "product_sold_out_heading",
+                }
+            )
+            self.assertEqual(
+                self.store.product(job["id"])["next_check"], start + 2 * delay
+            )
+            self.store.configure({"interval": 500})
+            self.store.request_single_check(job["id"])
+            manual = self.bridge.job()
+            self.assertEqual(manual["id"], job["id"])
+            self.bridge.result(
+                {
+                    **manual,
+                    "kind": "visible",
+                    "name": "Краска",
+                    "price": 45000,
+                    "currency": "RUB",
+                }
+            )
+            self.assertEqual(
+                self.store.product(job["id"])["next_check"], start + delay + 500
+            )
 
     def test_search_redirect_canonicalizes_only_one_explicit_product_id(self):
         self.assertEqual(parse_ref(REDIRECT), self.ref)
@@ -74,7 +127,7 @@ class AvailabilityTests(unittest.TestCase):
         self.assertIsNone(product["price"])
         self.assertEqual(product["seller"], "shop")
         self.assertTrue(product["enabled"])
-        self.assertGreaterEqual(product["next_check"], int(time.time()) + 599)
+        self.assertEqual(product["next_check"], product["last_success"] + 43200)
         self.assertEqual(len(self.store.history(self.pid)), 1)
         self.assertEqual(self.store.queue()[0]["state"], "cancelled")
         self.assertIsNone(self.store.claim_notification(event["id"]))
