@@ -1,0 +1,92 @@
+name: Check Chrome recovery on Windows
+on:
+  push:
+    branches: [qa/chrome-recovery-029]
+permissions:
+  contents: read
+jobs:
+  recovery:
+    runs-on: windows-2022
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements-dev.lock
+      - run: python -m pip install --require-hashes -r requirements-dev.lock
+      - name: Exercise the real PaintWatch worker and desktop Chrome
+        shell: python
+        run: |
+          import ctypes
+          from ctypes import wintypes
+          import os, sys
+          sys.path.insert(0, os.getcwd())
+          from pathlib import Path
+          import subprocess
+          import time
+          from paintwatch.domain import parse_ref
+          from paintwatch.bridge import BrowserBridge
+          from paintwatch.platform import SecretStore, chrome_window_open
+          from paintwatch.store import Store
+          from paintwatch.worker import Worker
+
+          def wait_for(predicate, seconds):
+              until = time.monotonic() + seconds
+              while time.monotonic() < until:
+                  if predicate():
+                      return
+                  time.sleep(.5)
+              raise RuntimeError(f"Timed out: {predicate}")
+
+          def windows():
+              result = []
+              handle = None
+              while handle := user.FindWindowExW(None, handle, "Chrome_WidgetWin_1", None):
+                  pid = wintypes.DWORD()
+                  user.GetWindowThreadProcessId(handle,ctypes.byref(pid))
+                  if pid.value == browser.pid and user.IsWindowVisible(handle):
+                      result.append(handle)
+              return result
+
+          user = ctypes.WinDLL('user32')
+          user.FindWindowExW.argtypes = [wintypes.HWND,wintypes.HWND,wintypes.LPCWSTR,wintypes.LPCWSTR]
+          user.FindWindowExW.restype = wintypes.HWND
+          user.IsWindowVisible.argtypes = [wintypes.HWND]
+          user.GetWindowThreadProcessId.argtypes = [wintypes.HWND,ctypes.POINTER(wintypes.DWORD)]
+          user.ShowWindow.argtypes = [wintypes.HWND,ctypes.c_int]
+          user.IsIconic.argtypes = [wintypes.HWND]
+          user.PostMessageW.argtypes = [wintypes.HWND,wintypes.UINT,wintypes.WPARAM,wintypes.LPARAM]
+          assert not chrome_window_open()
+          root = Path(os.environ['RUNNER_TEMP'])
+          chrome = next(path for var in ['PROGRAMFILES','PROGRAMFILES(X86)'] if (path := Path(os.environ[var])/'Google/Chrome/Application/chrome.exe').is_file())
+          browser = subprocess.Popen([str(chrome), '--user-data-dir='+str(root/'first-profile'), '--no-first-run','--no-default-browser-check','about:blank'])
+          wait_for(windows, 25)
+          store = Store(root/'recovery-store')
+          store.add([parse_ref('196525150','ozon')], 'Fixture', '#arton')
+          store.configure({'monitoring':1})
+          worker = Worker(store, SecretStore(store.directory), BrowserBridge(store, 'fixture-key', port=0))
+          hwnd = windows()[0]
+          user.ShowWindow(hwnd, 6)
+          assert user.IsIconic(hwnd) and chrome_window_open()
+          worker.start()
+          try:
+              time.sleep(16)
+              assert worker.events.empty() and worker.thread.is_alive()
+              print('Minimized Chrome detected. No duplicate launch without extension.', flush=True)
+              assert user.PostMessageW(hwnd,0x10,0,0)
+              wait_for(lambda: not chrome_window_open(), 10)
+              closed = time.monotonic()
+              wait_for(chrome_window_open, 40)
+              event = worker.events.get(timeout=5)
+              print('Window returned, elapsed seconds',round(time.monotonic()-closed,1),event[0],flush=True)
+              assert event[0]=='status' and 'Google Chrome' in event[1]
+              assert worker.thread.is_alive() and store.setting('monitoring')=='1'
+              assert store.products()[0]['last_attempt'] is None
+              time.sleep(7)
+              assert worker.events.empty() and chrome_window_open()
+              print('Recovery passed. Monitoring enabled. No extra card request or duplicate launch.',flush=True)
+          finally:
+              worker.stop()
+              worker.thread.join(8)
