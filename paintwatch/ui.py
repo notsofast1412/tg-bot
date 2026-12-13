@@ -286,6 +286,9 @@ class Window:
         self.check_timeout = tk.StringVar(value=str(self.store.check_timeout()))
         self.dest = tk.StringVar(value=self.store.setting("wb_dest", "-1257786"))
         self.startup = tk.BooleanVar(value=self.store.setting("autostart", "0") == "1")
+        self.auto_open_chrome = tk.BooleanVar(
+            value=self.store.setting("auto_open_chrome", "1") == "1"
+        )
         form = ttk.Frame(self.settings_tab)
         form.pack(anchor="nw", fill="x")
         rows = [
@@ -331,7 +334,15 @@ class Window:
         ttk.Label(form, text="Браузер мониторинга и ссылок").grid(
             row=5, column=0, sticky="w", pady=8
         )
-        ttk.Label(form, text="Google Chrome").grid(row=5, column=1, sticky="w", padx=16)
+        browser = ttk.Frame(form)
+        browser.grid(row=5, column=1, sticky="w", padx=16)
+        ttk.Label(browser, text="Google Chrome").pack(side="left", padx=(0, 12))
+        if sys.platform == "win32":
+            ttk.Checkbutton(
+                browser,
+                text="Открывать Chrome, если он закрылся во время проверок",
+                variable=self.auto_open_chrome,
+            ).pack(side="left")
         ttk.Checkbutton(
             form, text="Запускать при входе в Windows", variable=self.startup
         ).grid(row=6, column=1, sticky="w", pady=12, padx=16)
@@ -384,7 +395,7 @@ class Window:
             ttk.Button(bar, text=label, command=action).pack(side="left", padx=(0, 8))
         ttk.Label(
             self.settings_tab,
-            text="В Google Chrome загрузите папку extension.\nВ его окне вставьте код подключения. Держите выбранный браузер и PaintWatch открытыми.\nАвтоочистка расширения раз в 30 минут оставляет одну служебную вкладку. Лимит задаёт число одновременных проверок.\nПустое поле токена сохраняет прежний токен. В Windows токен защищён DPAPI.\nСон и выключение останавливают мониторинг. CAPTCHA проходится вручную в обычном браузере.",
+            text="В Google Chrome загрузите папку extension.\nВ его окне вставьте код подключения. Чтобы закрыть Chrome вручную, сначала остановите мониторинг.\nАвтоочистка расширения раз в 30 минут оставляет одну служебную вкладку. Лимит задаёт число одновременных проверок.\nПустое поле токена сохраняет прежний токен. В Windows токен защищён DPAPI.\nСон и выключение останавливают мониторинг. CAPTCHA проходится вручную в обычном браузере.",
             wraplength=1060,
             style="Muted.TLabel",
         ).pack(anchor="w", pady=16)
@@ -527,7 +538,7 @@ class Window:
     def scan_all(self):
         count = self.store.request_scan()
         self.status.set(
-            f"Разовая проверка: {count} товаров. Откройте выбранный браузер с расширением"
+            f"Разовая проверка: {count} товаров. Для проверки нужен Chrome с подключённым расширением"
         )
         self.refresh()
 
@@ -686,6 +697,7 @@ class Window:
                     "check_timeout": timeout,
                     "wb_dest": dest,
                     "autostart": int(self.startup.get()),
+                    "auto_open_chrome": int(self.auto_open_chrome.get()),
                 }
             )
             if changed_interval:

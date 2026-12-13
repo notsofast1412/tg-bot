@@ -2,13 +2,14 @@ import asyncio
 from contextlib import suppress
 from concurrent.futures import Future
 from queue import Empty, Queue
+import sys
 import threading
 import time
 
 from .browser import BrowserCollector
 from .control import TelegramControl
 from .domain import PriceError
-from .platform import open_normal_browser
+from .platform import chrome_window_open, open_normal_browser
 from .telegram import Telegram, TelegramError, deliver
 
 
@@ -17,6 +18,9 @@ class Worker:
         self.store = store
         self.vault = vault
         self.bridge = bridge
+        self.next_chrome_check = 0.0
+        self.chrome_missing_since = None
+        self.next_chrome_launch = 0.0
         self.commands = Queue()
         self.events = Queue()
         self.stop_requested = threading.Event()
@@ -82,6 +86,42 @@ class Worker:
             return f"Резервная копия: {self.store.backup(value)}"
         raise ValueError("Неизвестная команда")
 
+    def check_chrome(self):
+        if sys.platform != "win32" or not self.bridge or self.stop_requested.is_set():
+            return
+        now = time.monotonic()
+        if now < self.next_chrome_check:
+            return
+        self.next_chrome_check = now + 5
+        if not self.store.needs_chrome():
+            self.chrome_missing_since = None
+            return
+        try:
+            if chrome_window_open():
+                self.chrome_missing_since = None
+                return
+            if self.chrome_missing_since is None:
+                self.chrome_missing_since = now
+                return
+            if now - self.chrome_missing_since < 10 or now < self.next_chrome_launch:
+                return
+            # Recheck the user's stop switch before starting a separate process.
+            if self.stop_requested.is_set() or not self.store.needs_chrome():
+                return
+            self.next_chrome_launch = now + 60
+            open_normal_browser("about:blank")
+            self.events.put(
+                (
+                    "status",
+                    "Окно Chrome было закрыто. PaintWatch запустил Google Chrome",
+                )
+            )
+        except (OSError, RuntimeError) as error:
+            self.next_chrome_check = now + 60
+            self.events.put(
+                ("status", f"Автозапуск Chrome: {error}. Повтор через минуту")
+            )
+
     async def run(self):
         collector = BrowserCollector(self.store.directory, self.store)
         self.store.recover()
@@ -112,6 +152,7 @@ class Worker:
                                 f"Не удалось выполнить действие ({type(error).__name__})"
                             )
                         )
+                self.check_chrome()
                 settings = self.store.settings(
                     {
                         "interval": "600",

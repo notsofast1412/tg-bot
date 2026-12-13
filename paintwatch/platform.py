@@ -132,6 +132,58 @@ def autostart(enabled):
                 pass
 
 
+def chrome_window_open():
+    """Detect Chrome windows on the current Windows desktop, including minimized ones."""
+    user = ctypes.WinDLL("user32", use_last_error=True)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    user.FindWindowExW.argtypes = [
+        wintypes.HWND,
+        wintypes.HWND,
+        wintypes.LPCWSTR,
+        wintypes.LPCWSTR,
+    ]
+    user.FindWindowExW.restype = wintypes.HWND
+    user.IsWindowVisible.argtypes = [wintypes.HWND]
+    user.GetWindowThreadProcessId.argtypes = [
+        wintypes.HWND,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+
+    # Edge and Electron also use Chrome_WidgetWin_1. Match the owning executable.
+    window = None
+    while window := user.FindWindowExW(None, window, "Chrome_WidgetWin_1", None):
+        if not user.IsWindowVisible(window):
+            continue
+        pid = wintypes.DWORD()
+        if not user.GetWindowThreadProcessId(window, ctypes.byref(pid)):
+            continue
+        process = kernel.OpenProcess(
+            0x1000, False, pid.value
+        )  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not process:
+            continue
+        try:
+            path = ctypes.create_unicode_buffer(32768)
+            length = wintypes.DWORD(len(path))
+            if kernel.QueryFullProcessImageNameW(
+                process, 0, path, ctypes.byref(length)
+            ):
+                if Path(path.value).name.lower() == "chrome.exe":
+                    return True
+        finally:
+            kernel.CloseHandle(process)
+    return False
+
+
 def open_normal_browser(url):
     import shutil
     import subprocess

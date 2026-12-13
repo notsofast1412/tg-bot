@@ -326,6 +326,25 @@ class Store:
                 )
             ]
 
+    def needs_chrome(self):
+        with self.db() as db:
+            settings = self.settings(
+                {"collector": "extension", "auto_open_chrome": "1", "monitoring": "0"},
+                connection=db,
+            )
+            if (
+                settings["collector"] != "extension"
+                or settings["auto_open_chrome"] != "1"
+            ):
+                return False
+            return bool(
+                db.execute(
+                    "SELECT EXISTS(SELECT 1 FROM manual_checks) OR "
+                    "(? AND EXISTS(SELECT 1 FROM products WHERE enabled=1))",
+                    (settings["monitoring"] == "1",),
+                ).fetchone()[0]
+            )
+
     def has_enabled_products(self):
         with self.db() as db:
             return (

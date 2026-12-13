@@ -61,9 +61,12 @@ class WindowTests(unittest.TestCase):
         self.assertFalse(self.store.product(int(pid))["enabled"])
         self.window.chat.set("-100123")
         self.window.interval.set("20")
+        self.assertTrue(self.window.auto_open_chrome.get())
+        self.window.auto_open_chrome.set(False)
         with patch("paintwatch.ui.autostart"):
             self.window.save_settings()
         self.assertEqual(self.store.setting("interval"), "20")
+        self.assertEqual(self.store.setting("auto_open_chrome"), "0")
         self.assertEqual(self.store.setting("monitoring", "0"), "0")
 
     def test_single_check_uses_the_selected_product(self):
