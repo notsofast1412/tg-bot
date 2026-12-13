@@ -1,0 +1,24 @@
+name: Publish PaintWatch 0.4.29 Windows test archive
+on:
+  push:
+    branches: [delivery/paintwatch-0.4.29-windows]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download the verified build and attach it to its prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          file=PaintWatch-0.4.29-Windows-x64.zip
+          gh api "repos/$GH_REPO/actions/artifacts/16671527435/zip" > "$file"
+          echo "de57ee8af5e79ae3895939796fd28dabe2248255328ca8d837b615bef5fc9091  $file" | sha256sum -c -
+          gh release create paintwatch-0.4.29-test "$file" \
+            --target 3e662f972f76ebcd2033d55fe1029ca105a150d9 \
+            --prerelease --latest=false --title 'PaintWatch 0.4.29 для Windows x64 — тестовая сборка' \
+            --notes 'PaintWatch откроет Google Chrome, если во время мониторинга или разовой проверки закроются все его окна. Функция включена по умолчанию в настройках Windows-приложения. Расширение 0.4.27 подходит. Завершите программу через «Выход» и распакуйте весь архив в прежнюю папку.'
