@@ -1,0 +1,25 @@
+name: Publish PaintWatch 0.4.30 Ozon comparison and performance report
+on:
+  push:
+    branches: [delivery/paintwatch-0.4.30-ozon]
+permissions:
+  contents: write
+jobs:
+  publish:
+    if: github.repository == 'notsofast1412/tg-bot'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Attach the verified Ozon test extension and report to the existing release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag=paintwatch-0.4.30-test
+          test "$(gh api "repos/$GH_REPO/releases/tags/$tag" --jq .id)" = "484904445"
+          gh api "repos/$GH_REPO/git/blobs/e2a14aa8f607475cd0b02533cf6c25af80a7ce12" --jq .content | base64 --decode > 'PaintWatch-Ozon-Compare-0.1.0.zip'
+          echo 'df9bc520d8845593b56422cb5f92511a946fadaa2a616163d0b3b56c50f702ea  PaintWatch-Ozon-Compare-0.1.0.zip' | sha256sum -c -
+          gh api "repos/$GH_REPO/git/blobs/b12528e5f618a874c71dcb21e799a86d703409f9" --jq .content | base64 --decode > 'PaintWatch-performance-030.md'
+          echo '87df440e045272626fb1eb074fb8c4350a529210f78ea9325c7838e8474dafb7  PaintWatch-performance-030.md' | sha256sum -c -
+          gh release upload "$tag" 'PaintWatch-Ozon-Compare-0.1.0.zip' 'PaintWatch-performance-030.md'
