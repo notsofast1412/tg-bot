@@ -8,8 +8,10 @@ from tkinter import filedialog, messagebox, ttk
 from . import __version__
 from .clipboard import ClipboardActions
 from .bridge import BrowserBridge
-from .domain import display_time, money, parse_batch, rub
+from .domain import CURRENT_PRICE_STATUSES, display_time, money, parse_batch, rub
 from .platform import SecretStore, autostart, extension_directory
+from .table import Table
+from .theme import apply_theme
 from .worker import Worker
 
 
@@ -24,28 +26,28 @@ STATES = {
 }
 
 
-def when(value):
-    return display_time(value)
-
-
-def sync_rows(tree, rows, cache):
-    """Keep existing Tk rows and update only values changed since the last refresh."""
+def sync_rows(tree, rows, cache, tags=None):
+    """Update changed rows only, preserving selection and both scroll positions."""
     current = tuple(tree.get_children())
     wanted = tuple(iid for iid, _ in rows)
     wanted_set = set(wanted)
     removed = [iid for iid in current if iid not in wanted_set]
     if removed:
         tree.delete(*removed)
-    existing = set(current) - set(removed)
+    existing = set(current)
     for index, (iid, values) in enumerate(rows):
+        options = {"values": values}
+        if tags is not None:
+            options["tags"] = tags[iid]
         if iid not in existing:
-            tree.insert("", index, iid=iid, values=values)
-        elif cache.get(iid) != values:
-            tree.item(iid, values=values)
-        if current != wanted:
-            tree.move(iid, "", index)
-    cache.clear()
-    cache.update(rows)
+            tree.insert("", index, iid=iid, **options)
+        elif cache.get(iid) != options:
+            tree.item(iid, **options)
+        cache[iid] = options
+    for iid in removed:
+        cache.pop(iid, None)
+    if current != wanted and tree.get_children() != wanted:
+        tree.set_children("", *wanted)
 
 
 class Window:
@@ -55,7 +57,7 @@ class Window:
         self.root.title(f"PaintWatch {__version__} — мониторинг цен")
         self.root.geometry("1280x820")
         self.root.minsize(1020, 650)
-        self.root.configure(background="#f1f5f9")
+        apply_theme(self.root)
         self.actions = Queue()
         self.pending = []
         self.row_cache = {}
@@ -71,37 +73,33 @@ class Window:
             pairing.save(key)
         self.bridge = BrowserBridge(store, key)
         self.worker = Worker(store, vault, bridge=self.bridge)
-        self.status = tk.StringVar(value="Мониторинг остановлен")
+        self.status = tk.StringVar()
         self.search = tk.StringVar()
         self.market = tk.StringVar(value="Все площадки")
-        style = ttk.Style(self.root)
-        style.theme_use("clam")
-        style.configure(".", font=("Segoe UI", 10))
-        style.configure("TFrame", background="#f1f5f9")
-        style.configure("TLabel", background="#f1f5f9", foreground="#0f172a")
-        style.configure("Title.TLabel", font=("Segoe UI", 24, "bold"))
-        style.configure("Muted.TLabel", foreground="#475569")
-        style.configure("TButton", padding=(12, 7))
-        style.configure("Primary.TButton", background="#2563eb", foreground="white")
-        style.map("Primary.TButton", background=[("active", "#1d4ed8")])
-        style.configure(
-            "Treeview", rowheight=32, background="white", fieldbackground="white"
+        header = ttk.Frame(self.root, style="Header.TFrame", padding=(22, 12))
+        header.pack(fill="x")
+        mark = tk.Canvas(
+            header, width=31, height=31, highlightthickness=0, background="#2466e9"
         )
-        style.configure("Treeview.Heading", padding=8, font=("Segoe UI", 10, "bold"))
-        outer = ttk.Frame(self.root, padding=20)
-        outer.pack(fill="both", expand=True)
-        header = ttk.Frame(outer)
-        header.pack(fill="x", pady=(0, 16))
+        mark.pack(side="left", padx=(0, 10))
+        mark.create_line(
+            6, 10, 6, 22, 25, 22, 25, 10, 16, 17, 6, 10, fill="white", width=2
+        )
         ttk.Label(header, text="PaintWatch", style="Title.TLabel").pack(side="left")
-        ttk.Label(
-            header,
-            text="WB с Кошельком · Ozon по карте\nУведомления в Telegram-группу",
-            style="Muted.TLabel",
-        ).pack(side="left", padx=24)
-        self.monitor_button = ttk.Button(
-            header, text="▶ Запустить", style="Primary.TButton", command=self.toggle
+        ttk.Label(header, text=__version__, style="Header.TLabel").pack(
+            side="left", padx=10
         )
-        self.monitor_button.pack(side="right")
+        self.monitor_button = ttk.Button(
+            header, style="Primary.TButton", command=self.toggle
+        )
+        self.monitor_button.pack(side="right", padx=(18, 0))
+        self.monitor_state = ttk.Label(header, style="Header.TLabel")
+        self.monitor_state.pack(side="right")
+        ttk.Label(header, text="•", style="Header.TLabel").pack(side="right", padx=10)
+        self.connection = ttk.Label(header, style="Header.TLabel")
+        self.connection.pack(side="right")
+        outer = ttk.Frame(self.root, padding=(12, 6, 12, 9))
+        outer.pack(fill="both", expand=True)
         self.notebook = ttk.Notebook(outer)
         self.notebook.pack(fill="both", expand=True)
         self.products_tab = ttk.Frame(self.notebook, padding=12)
@@ -151,42 +149,51 @@ class Window:
         )
         self.log.pack(fill="both", expand=True)
         footer = ttk.Frame(outer)
-        footer.pack(fill="x", pady=(12, 0))
-        ttk.Label(footer, textvariable=self.status, style="Muted.TLabel").pack(
-            side="left"
-        )
+        footer.pack(fill="x", pady=(3, 0))
+        ttk.Button(footer, text="Выход", command=self.exit).pack(side="right")
         ttk.Button(footer, text="Резервная копия", command=self.backup).pack(
-            side="right"
+            side="right", padx=8
         )
-        ttk.Button(footer, text="Выход", command=self.exit).pack(side="right", padx=8)
+        ttk.Label(footer, textvariable=self.status, style="Muted.TLabel").pack(
+            side="left", padx=10
+        )
         self.root.protocol("WM_DELETE_WINDOW", self.hide)
         self.refresh()
 
     def _products(self):
+        summary = ttk.Frame(self.products_tab, style="Panel.TFrame", padding=(0, 8))
+        summary.pack(fill="x", pady=(0, 10))
+        self.metrics = {}
+        for i, (key, label, color) in enumerate(
+            (
+                ("total", "Всего товаров", "#14253d"),
+                ("active", "Проверяется", "#1e5bd7"),
+                ("ready", "Готовы к проверке", "#14253d"),
+                ("speed", "Успешно в минуту", "#087a67"),
+                ("wb", "Ошибки WB", "#14253d"),
+                ("ozon", "Ошибки Ozon", "#14253d"),
+            )
+        ):
+            summary.columnconfigure(i, weight=1, uniform="metric")
+            box = ttk.Frame(summary, style="Panel.TFrame")
+            box.grid(row=0, column=i, sticky="ew", padx=12)
+            ttk.Label(box, text=label, style="Metric.TLabel").pack(anchor="w")
+            value = ttk.Label(box, style="Number.TLabel", foreground=color)
+            value.pack(anchor="w", pady=(2, 0))
+            self.metrics[key] = value
+
         bar = ttk.Frame(self.products_tab)
-        bar.pack(fill="x", pady=(0, 10))
+        bar.pack(fill="x", pady=(0, 9))
         ttk.Button(
             bar, text="+ Добавить", style="Primary.TButton", command=self.add
         ).pack(side="left")
-        for title, action in (
-            ("Изменить", self.edit),
-            ("Пауза / продолжить", self.pause),
-            ("Удалить", self.delete),
-            ("История", self.history),
-        ):
-            ttk.Button(bar, text=title, command=action).pack(side="left", padx=(6, 0))
-        scan_bar = ttk.Frame(self.products_tab)
-        scan_bar.pack(fill="x", pady=(0, 10))
-        ttk.Button(
-            scan_bar,
-            text="Проверить все сейчас",
-            style="Primary.TButton",
-            command=self.scan_all,
-        ).pack(side="left")
+        ttk.Button(bar, text="Проверить все сейчас", command=self.scan_all).pack(
+            side="left", padx=6
+        )
         self.verification_buttons = {}
-        for market, label in (("wb", "WB"), ("ozon", "Ozon")):
-            group = ttk.Frame(scan_bar)
-            group.pack(side="right", padx=(10, 0))
+        for market, label in (("ozon", "Ozon"), ("wb", "WB")):
+            group = ttk.Frame(bar)
+            group.pack(side="right", padx=(12, 0))
             for command, title in (
                 ("open_site", f"Капча {label}"),
                 ("resume_site", f"Прошёл {label}"),
@@ -196,83 +203,151 @@ class Window:
                     text=title,
                     command=lambda c=command, m=market: self.submit(c, m),
                 )
-                button.pack(side="left")
+                button.pack(side="left", padx=(2, 0))
                 self.verification_buttons[command, market] = button
         self.scan_status = tk.StringVar()
-        ttk.Label(scan_bar, textvariable=self.scan_status, style="Muted.TLabel").pack(
-            side="left", padx=12
+        ttk.Label(bar, textvariable=self.scan_status, style="Muted.TLabel").pack(
+            side="left", padx=4
         )
-        filters = ttk.Frame(self.products_tab)
-        filters.pack(fill="x", pady=(0, 10))
-        ttk.Combobox(
-            filters,
-            textvariable=self.market,
-            values=list(MARKETS),
-            state="readonly",
-            width=18,
-        ).pack(side="left")
-        entry = ttk.Entry(filters, textvariable=self.search, width=35)
-        ClipboardActions(entry)
-        entry.pack(side="left", padx=8)
-        ttk.Label(
-            filters, text="Поиск по названию, артикулу или тегу", style="Muted.TLabel"
-        ).pack(side="left")
-        self.search.trace_add("write", lambda *_: self.refresh())
-        self.market.trace_add("write", lambda *_: self.refresh())
-        self.tree = self._table(
-            self.products_tab,
-            [
-                ("id", "№", 42),
-                ("market", "Площадка", 92),
-                ("name", "Товар", 260),
-                ("price", "Цена", 95),
-                ("threshold", "Порог", 95),
-                ("tag", "Тег", 100),
-                ("status", "Статус", 155),
-                ("checked", "Проверено", 100),
-            ],
-        )
-        self.tree.bind("<Double-1>", lambda _: self.edit())
-        buttons = ttk.Frame(self.products_tab)
-        buttons.pack(fill="x", pady=(12, 0))
-        for title, action in (
-            ("Проверить выбранную сейчас", self.check),
-            ("Открыть браузер", lambda: self.browser_command("open")),
-            ("Я прошёл проверку", lambda: self.browser_command("resume")),
-        ):
-            ttk.Button(buttons, text=title, command=action).pack(
-                side="left", padx=(0, 8)
-            )
-        ttk.Label(
-            self.products_tab,
-            text="«Проверить все сейчас» запускает разовый обход включённых товаров вне расписания. Паузы площадок сохраняются.",
-            style="Muted.TLabel",
-        ).pack(anchor="w", pady=(10, 0))
-        self.details = tk.StringVar(
-            value="Выберите товар, чтобы увидеть причину ошибки и характеристики"
-        )
-        ttk.Label(
-            self.products_tab,
-            textvariable=self.details,
-            wraplength=1120,
-            style="Muted.TLabel",
-        ).pack(anchor="w", pady=8)
-        self.tree.bind("<<TreeviewSelect>>", lambda _: self.show_details())
 
-    def _table(self, parent, columns):
-        frame = ttk.Frame(parent)
-        frame.pack(fill="both", expand=True)
-        tree = ttk.Treeview(
-            frame, columns=[c[0] for c in columns], show="headings", selectmode="browse"
+        filters = ttk.Frame(self.products_tab)
+        filters.pack(fill="x", pady=(0, 9))
+        ttk.Label(filters, text="Поиск").pack(side="left")
+        entry = ttk.Entry(filters, textvariable=self.search, width=12)
+        ClipboardActions(entry)
+        entry.pack(side="left", fill="x", expand=True, padx=8)
+        self.root.bind(
+            "<Control-f>",
+            lambda _: entry.focus_set() if entry.winfo_viewable() else None,
         )
-        scroll = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
-        tree.configure(yscrollcommand=scroll.set)
-        for key, title, width in columns:
-            tree.heading(key, text=title)
-            tree.column(key, width=width, minwidth=40, stretch=key in ("name", "error"))
-        tree.pack(side="left", fill="both", expand=True)
-        scroll.pack(side="right", fill="y")
-        return tree
+        self.tag_filter = tk.StringVar(value="Все теги")
+        self.state_filter = tk.StringVar(value="Все статусы")
+
+        def select(variable, values, width):
+            combo = ttk.Combobox(
+                filters,
+                textvariable=variable,
+                values=values,
+                state="readonly",
+                width=width,
+            )
+            combo.pack(side="left", padx=(0, 8))
+            return combo
+
+        select(self.market, list(MARKETS), 15)
+        self.tags_filter_box = select(self.tag_filter, ["Все теги"], 14)
+        select(
+            self.state_filter,
+            [
+                "Все статусы",
+                "С ошибками",
+                "Ниже порога",
+                "Товар закончился",
+                "Проверено",
+                "Проверяется",
+                "Ожидает проверки",
+                "Нужна ручная проверка",
+                "Пауза",
+            ],
+            23,
+        )
+        ttk.Button(filters, text="Сбросить", command=self.reset_filters).pack(
+            side="left", padx=(0, 8)
+        )
+        columns = ttk.Button(
+            filters,
+            text="Столбцы ▾",
+            command=lambda: self.tree.popup(
+                columns.winfo_rootx(), columns.winfo_rooty() + columns.winfo_height()
+            ),
+        )
+        columns.pack(side="right")
+        self.tree = Table(
+            self.products_tab,
+            self.store,
+            "products",
+            [
+                ("id", "№", 52),
+                ("market", "Площадка", 100),
+                ("name", "Товар", 164),
+                ("price", "Цена", 102),
+                ("threshold", "Порог", 102),
+                ("tag", "Тег", 88),
+                ("status", "Статус", 175),
+                ("last_success", "Проверено", 164),
+                ("article", "Артикул", 138),
+                ("next_check", "Следующая проверка", 204),
+                ("seller", "Продавец", 136),
+            ],
+            hidden=("article", "next_check", "seller"),
+            sort=self.sort_products,
+            edit=self.edit,
+        )
+        self.tree.bind("<<TreeviewSelect>>", lambda _: self.show_details())
+        self.tree.tag_configure("stripe", background="#f6f9fd")
+        self.tree.tag_configure("issue", foreground="#b13439")
+        self.tree.tag_configure("muted", foreground="#697e96")
+        self.tree.tag_configure("below", foreground="#007459")
+        self.sort_key = "id"
+        self.descending = True
+        self.tree.heading("id", text="№ ▼")
+        self.products = []
+        for var in (self.search, self.market, self.state_filter, self.tag_filter):
+            var.trace_add("write", lambda *_: self.filter_products())
+
+        buttons = ttk.Frame(self.products_tab)
+        buttons.pack(fill="x", pady=(9, 6))
+        self.shown = ttk.Label(buttons, style="Muted.TLabel")
+        self.shown.pack(side="right")
+        self.row_actions = []
+        for title, action in (
+            ("Проверить товар", self.check),
+            ("Открыть карточку", self.open_card),
+            ("Изменить", self.edit),
+            ("История", self.history),
+            ("Отключить товар", self.pause),
+            ("Удалить", self.delete),
+        ):
+            button = ttk.Button(
+                buttons,
+                text=title,
+                command=action,
+                style="Delete.TButton" if action == self.delete else "TButton",
+            )
+            button.pack(side="left", padx=(0, 6))
+            self.row_actions.append(button)
+            if action == self.pause:
+                self.enable_button = button
+            elif action == self.check:
+                self.check_button = button
+
+        self.details = tk.StringVar()
+        panel = ttk.Frame(self.products_tab)
+        panel.pack(fill="x")
+        self.info = tk.Text(
+            panel,
+            height=3,
+            wrap="word",
+            font=("Segoe UI", -13),
+            background="#f1f5f9",
+            foreground="#50647d",
+            relief="flat",
+            highlightthickness=0,
+            state="disabled",
+        )
+        scroll = ttk.Scrollbar(panel, orient="vertical", command=self.info.yview)
+        self.info.configure(
+            yscrollcommand=lambda a, b: self._scroll_details(scroll, a, b)
+        )
+        self.info.pack(side="left", fill="x", expand=True)
+
+    @staticmethod
+    def _scroll_details(scroll, start, end):
+        scroll.set(start, end)
+        if float(start) > 0 or float(end) < 1:
+            scroll.pack(side="right", fill="y")
+        else:
+            scroll.pack_forget()
 
     def _tags(self):
         ttk.Label(
@@ -280,8 +355,11 @@ class Window:
             text="Уведомление — при цене ниже порога; повторное — при снижении ещё минимум на 15 ₽ от последнего отправленного. Изменение порога само по себе не вызывает рассылку.",
             wraplength=1050,
         ).pack(anchor="w", pady=(0, 12))
-        self.tags_tree = self._table(
-            self.tags_tab, [("name", "Тег", 220), ("threshold", "Порог", 200)]
+        self.tags_tree = Table(
+            self.tags_tab,
+            self.store,
+            "tags",
+            [("name", "Тег", 220), ("threshold", "Порог", 200)],
         )
         bar = ttk.Frame(self.tags_tab)
         bar.pack(anchor="w", pady=10)
@@ -364,16 +442,18 @@ class Window:
         ttk.Label(form, text="Код подключения расширения").grid(
             row=7, column=0, sticky="w", pady=8
         )
+        pairing = ttk.Frame(form)
+        pairing.grid(row=7, column=1, sticky="w", padx=16)
         self.pairing_display = tk.StringVar(value=self.bridge.key)
         ttk.Entry(
-            form,
+            pairing,
             textvariable=self.pairing_display,
             state="readonly",
             show="•",
-            width=45,
-        ).grid(row=7, column=1, sticky="w", padx=16)
-        ttk.Button(form, text="Скопировать код", command=self.copy_pairing).grid(
-            row=7, column=2, padx=4
+            width=38,
+        ).pack(side="left")
+        ttk.Button(pairing, text="Скопировать код", command=self.copy_pairing).pack(
+            side="left", padx=8
         )
         ttk.Button(
             form, text="Открыть папку расширения", command=self.open_extension
@@ -421,8 +501,10 @@ class Window:
             text="При неизвестном результате отправки сначала проверьте группу по номеру события. Повтор может создать дубликат.",
             wraplength=1050,
         ).pack(anchor="w", pady=(0, 12))
-        self.queue_tree = self._table(
+        self.queue_tree = Table(
             self.queue_tab,
+            self.store,
+            "notifications",
             [
                 ("id", "Событие", 65),
                 ("name", "Товар", 240),
@@ -439,24 +521,67 @@ class Window:
         selection = self.tree.selection()
         return self.store.product(int(selection[0])) if selection else None
 
-    def refresh(self):
-        selection = self.tree.selection()
-        selected_tag = self.tags_tree.selection()
-        selected_event = self.queue_tree.selection()
-        query = self.search.get().casefold()
+    def sort_products(self, key):
+        self.tree.heading(self.sort_key, text=self.tree.titles[self.sort_key])
+        self.descending = not self.descending if self.sort_key == key else False
+        self.sort_key = key
+        arrow = "▼" if self.descending else "▲"
+        self.tree.heading(key, text=f"{self.tree.titles[key]} {arrow}")
+        self.filter_products()
+        self.tree.yview_moveto(0)
+
+    def reset_filters(self):
+        for var, value in (
+            (self.search, ""),
+            (self.market, "Все площадки"),
+            (self.tag_filter, "Все теги"),
+            (self.state_filter, "Все статусы"),
+        ):
+            if var.get() != value:
+                var.set(value)
+
+    def filter_products(self):
+        query = self.search.get().strip().casefold()
         market = MARKETS[self.market.get()]
-        rows = []
-        for p in self.store.products():
+        tag = self.tag_filter.get()
+        state = self.state_filter.get()
+        matches = []
+        for p in self.products:
             if market and p["market"] != market:
+                continue
+            if tag != "Все теги" and tag != p["tag"]:
                 continue
             if (
                 query
                 and query not in f"{p['name']} {p['article']} {p['tag']}".casefold()
             ):
                 continue
+            if not (
+                state in ("Все статусы", p["status"])
+                or (state == "С ошибками" and p["enabled"] and p["issue"])
+                or (state == "Ниже порога" and p["below_threshold"])
+                or (state == "Проверяется" and p["status"].startswith("Проверяется"))
+            ):
+                continue
+            matches.append(p)
+        key = self.sort_key
+
+        def value(p):
+            v = p[key]
+            return v.casefold() if isinstance(v, str) else v
+
+        # Empty prices and missing timestamps always go below known values.
+        present = [p for p in matches if p[key] not in (None, "", 0)]
+        missing = [p for p in matches if p[key] in (None, "", 0)]
+        present.sort(key=value, reverse=self.descending)
+        rows = []
+        tags = {}
+        for index, p in enumerate(present + missing):
+            iid = str(p["id"])
+            tags[iid] = ("stripe", p["style"]) if index % 2 else (p["style"],)
             rows.append(
                 (
-                    str(p["id"]),
+                    iid,
                     (
                         p["id"],
                         "Ozon" if p["market"] == "ozon" else "WB",
@@ -464,20 +589,51 @@ class Window:
                         rub(p["price"]),
                         rub(p["threshold"]),
                         p["tag"],
-                        p["status"] if p["enabled"] else "Пауза",
-                        when(p["last_success"]),
+                        p["status"],
+                        display_time(p["last_success"]),
+                        p["article"],
+                        display_time(p["next_check"]),
+                        p["seller"] or "—",
                     ),
-                ),
+                )
             )
-        sync_rows(self.tree, rows, self.row_cache.setdefault(self.tree, {}))
-        if selection and self.tree.exists(selection[0]):
-            self.tree.selection_set(selection[0])
+        sync_rows(self.tree, rows, self.row_cache.setdefault(self.tree, {}), tags)
+        self.shown.configure(text=f"Показано {len(rows)} из {len(self.products)}")
+        self.show_details()
+
+    def refresh(self):
+        self.products = self.store.products()
+        issues = {"wb": 0, "ozon": 0}
+        for p in self.products:
+            p["below_threshold"] = (
+                p["enabled"]
+                and not p["issue"]
+                and p["status"] in CURRENT_PRICE_STATUSES
+                and p["price"] is not None
+                and p["price"] < p["threshold"]
+            )
+            if not p["enabled"]:
+                p["status"] = "Пауза"
+                p["next_check"] = 0
+                p["style"] = "muted"
+            elif p["issue"]:
+                issues[p["market"]] += 1
+                p["style"] = "issue"
+            elif p["status"] == "Товар закончился":
+                p["style"] = "muted"
+            elif p["below_threshold"]:
+                p["style"] = "below"
+            else:
+                p["style"] = "normal"
+        self.filter_products()
+        tags = self.store.tags()
+        self.tags_filter_box.configure(
+            values=["Все теги", *(tag["name"] for tag in tags)]
+        )
+
         sync_rows(
             self.tags_tree,
-            [
-                (tag["name"], (tag["name"], rub(tag["threshold"])))
-                for tag in self.store.tags()
-            ],
+            [(tag["name"], (tag["name"], rub(tag["threshold"]))) for tag in tags],
             self.row_cache.setdefault(self.tags_tree, {}),
         )
         queue_rows = []
@@ -497,13 +653,7 @@ class Window:
         sync_rows(
             self.queue_tree, queue_rows, self.row_cache.setdefault(self.queue_tree, {})
         )
-        if selected_tag and self.tags_tree.exists(selected_tag[0]):
-            self.tags_tree.selection_set(selected_tag[0])
-        if selected_event and self.queue_tree.exists(selected_event[0]):
-            self.queue_tree.selection_set(selected_event[0])
         active = self.store.setting("monitoring", "0") == "1"
-        import time
-
         connected = time.time() - self.store.monitor_last_seen() < 120
         load = self.bridge.status()
         if self.notebook.select() != str(self.settings_page):
@@ -520,26 +670,62 @@ class Window:
             or self.store.setting("telegram_menu_error")
             or "ЛС: сохраните токен, отправьте боту /id, укажите Ваш ID. Команды: /help"
         )
-        self.scan_status.set(
-            f"Разовая проверка: осталось {load['manual']}"
-            if load["manual"]
-            else "Разовый обход не запущен"
-        )
+        self.scan_status.set(f"Осталось {load['manual']}" if load["manual"] else "")
         self.monitor_button.configure(
-            text="⏸ Остановить" if active or load["manual"] else "▶ Запустить"
+            text="Остановить" if load["monitoring"] else "Запустить"
         )
-        self.show_details()
+        self.monitor_state.configure(
+            text="Мониторинг включён"
+            if active
+            else "Разовая проверка"
+            if load["manual"]
+            else "Мониторинг остановлен",
+            foreground="#7bedc5" if load["monitoring"] else "#c5d6ee",
+        )
+        self.connection.configure(
+            text="Chrome подключён" if connected else "Ожидание Chrome"
+        )
+        self.metrics["total"].configure(text=len(self.products))
+        self.metrics["active"].configure(
+            text=f"{load['active']} / {load['parallelism']}"
+        )
+        self.metrics["ready"].configure(text=load["ready"])
+        self.metrics["speed"].configure(
+            text=str(load["performance"]["per_minute"]).replace(".", ",")
+        )
+        for market, count in issues.items():
+            self.metrics[market].configure(
+                text=count, foreground="#b13439" if count else "#14253d"
+            )
 
     def show_details(self):
         p = self.selected()
+        for button in self.row_actions:
+            button.configure(state="normal" if p else "disabled")
+        self.enable_button.configure(
+            text="Включить товар" if p and not p["enabled"] else "Отключить товар"
+        )
         if not p:
-            self.details.set(
-                "Выберите товар, чтобы увидеть причину ошибки и характеристики"
+            text = "Выберите товар для действий с карточкой. Поиск работает по названию, артикулу и тегу.\nПотяните заголовок для переноса столбца или его границу для изменения ширины."
+        else:
+            if not p["enabled"]:
+                self.check_button.configure(state="disabled")
+            status = p["issue"] or p["status"]
+            schedule = (
+                f"Следующая проверка {display_time(p['next_check'])}"
+                if p["enabled"]
+                else "Товар отключён"
             )
-        if p:
-            self.details.set(
-                f"{p['url']}\n{p['issue'] or p['status']} · Следующая проверка: {when(p['next_check'])}\nЦвет: {p['color'] or 'неизвестен'} · Объём: {p['volume'] or 'неизвестен'} · Упаковка: {p['pack'] or 'неизвестна'} · Продавец: {p['seller'] or 'не подтверждён'}"
+            text = (
+                f"{p['name']}  ·  {p['url']}\n{status}  ·  {schedule}\n"
+                f"Цвет: {p['color'] or '—'}   ·   Объём: {p['volume'] or '—'}   ·   Упаковка: {p['pack'] or '—'}   ·   Продавец: {p['seller'] or 'не подтверждён'}"
             )
+        if self.details.get() != text:
+            self.details.set(text)
+            self.info.configure(state="normal")
+            self.info.delete("1.0", "end")
+            self.info.insert("1.0", text)
+            self.info.configure(state="disabled")
 
     def toggle(self):
         active = self.bridge.status()["monitoring"]
@@ -610,13 +796,9 @@ class Window:
         )
         self.refresh()
 
-    def browser_command(self, command):
+    def open_card(self):
         if p := self.selected():
-            self.submit(command, p["id"])
-        else:
-            messagebox.showinfo(
-                "Выбор товара", "Сначала выберите товар", parent=self.root
-            )
+            self.submit("open", p["id"])
 
     def submit(self, command, value=None):
         if self.smoke:
@@ -650,15 +832,21 @@ class Window:
         dialog = tk.Toplevel(self.root)
         dialog.title(f"История — {p['name']}")
         dialog.geometry("820x500")
-        table = self._table(
+        table = Table(
             dialog,
-            [("time", "Время", 150), ("price", "Цена", 130), ("name", "Источник", 450)],
+            self.store,
+            "history",
+            [("time", "Время", 185), ("price", "Цена", 130), ("name", "Источник", 450)],
         )
         for row in self.store.history(p["id"]):
             table.insert(
                 "",
                 "end",
-                values=(when(row["observed_at"]), rub(row["price"]), row["source"]),
+                values=(
+                    display_time(row["observed_at"]),
+                    rub(row["price"]),
+                    row["source"],
+                ),
             )
 
     def save_settings(self):
@@ -916,7 +1104,7 @@ class ProductDialog:
                 outer, text="Вставить из буфера", command=self.clipboard.paste
             )
             self.paste_button.pack(anchor="w", pady=(0, 6))
-            self.root.after_idle(self.urls.focus_set)
+            self.urls.bind("<Map>", lambda _: self.urls.focus_set())
             ttk.Label(outer, text="Площадка для числовых артикулов:").pack(anchor="w")
             ttk.Combobox(
                 outer,

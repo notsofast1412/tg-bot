@@ -27,10 +27,9 @@ class Tree:
         self.calls.append(("update", iid))
         self.values[iid] = values
 
-    def move(self, iid, parent, index):
-        self.calls.append(("move", iid))
-        self.ids.remove(iid)
-        self.ids.insert(index, iid)
+    def set_children(self, parent, *ids):
+        self.calls.append(("order", ids))
+        self.ids = list(ids)
 
     def delete(self, *ids):
         self.calls.append(("delete", ids))

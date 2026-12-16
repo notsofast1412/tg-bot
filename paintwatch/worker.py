@@ -68,18 +68,13 @@ class Worker:
             return f"Проверка на {label} подтверждена. Карточек для повторной проверки — {count}"
         if command == "open":
             p = self.store.product(value)
-            if p:
-                if self.store.setting("collector", "extension") == "playwright":
-                    await collector.open(p)
-                else:
-                    open_normal_browser(p["url"])
-            return "Браузер открыт. После ручной проверки нажмите «Я прошёл проверку»"
-        if command == "resume":
-            self.store.resume_after_verification(value)
-            return "Запрошена повторная проверка выбранного товара"
-        if command == "browser":
-            await collector.close()
-            return "Настройка браузера сохранена"
+            if not p:
+                raise ValueError("Товар удалён")
+            if self.store.setting("collector", "extension") == "playwright":
+                await collector.open(p)
+            else:
+                open_normal_browser(p["url"])
+            return f"Открыта карточка {p['article']}"
         if command in ("diagnose", "test"):
             token = self.vault.read()
             chat_id = self.store.setting("chat_id")

@@ -135,3 +135,153 @@ class WindowTests(unittest.TestCase):
             actions.paste()
         info.assert_called_once()
         self.assertEqual(entry.get(), "новое")
+
+    def test_drag_and_resize_columns_then_restore_saved_layout(self):
+        from paintwatch.table import Table
+        from tkinter import ttk
+
+        w = self.window
+        w.root.geometry("1020x650")
+        w.root.deiconify()
+        w.root.update()
+        tree = w.tree
+        self.assertTrue(w.enable_button.winfo_ismapped())
+
+        def drag(start, end):
+            for event, x in (
+                ("<ButtonPress-1>", start),
+                ("<B1-Motion>", end),
+                ("<ButtonRelease-1>", end),
+            ):
+                tree.event_generate(event, x=x, y=10)
+                w.root.update()
+
+        def position(key, region):
+            column = f"#{tree.order.index(key) + 1}"
+            return next(
+                x
+                for x in range(5, tree.winfo_width())
+                if tree.identify_region(x, 10) == region
+                and tree.identify_column(x) == column
+            )
+
+        with patch("paintwatch.ui.ProductDialog") as edit:
+            drag(position("market", "heading") + 10, position("price", "heading") + 10)
+            self.assertEqual(tree.order[1:4], ["name", "price", "market"])
+            widths = {key: tree.column(key, "width") for key in tree.order}
+            separator = position("name", "separator")
+            drag(separator, separator + 220)
+            widths["name"] += 220
+            self.assertEqual(
+                {key: tree.column(key, "width") for key in tree.order}, widths
+            )
+            self.assertLess(tree.xview()[1], 1)
+            tree.xview_moveto(1)
+            w.root.update()
+            self.assertGreater(tree.xview()[0], 0)
+            w.refresh()
+            self.assertEqual(tree.xview()[1], 1)
+            edit.assert_not_called()
+
+        tree._toggle("article")
+        columns = [(key, title, tree.base[key]) for key, title in tree.titles.items()]
+        restored = Table(
+            ttk.Frame(w.root),
+            self.store,
+            "products",
+            columns,
+            hidden=("article", "next_check", "seller"),
+        )
+        self.assertEqual(restored.order, tree.order)
+        self.assertEqual(restored.column("name", "width"), widths["name"])
+        self.assertIn("article", restored.order)
+        restored.reset()
+        self.assertEqual(restored.order[:3], ["id", "market", "name"])
+        self.assertNotIn("article", restored.order)
+        self.assertFalse(restored.widths)
+
+    def test_invalid_table_preferences_do_not_prevent_startup(self):
+        tree = self.window.tree
+        for value in (
+            "invalid",
+            "null",
+            '{"order":["bad","name"],"widths":{}}',
+            '{"order":["name","name"],"widths":{}}',
+        ):
+            self.store.configure({tree.preference: value})
+            tree._restore()
+            self.assertEqual(tree.order, tree.defaults)
+
+    def test_product_actions_do_not_stop_other_checks(self):
+        w = self.window
+        self.store.add(
+            [parse_ref("111", "wb"), parse_ref("222", "ozon")], "Краска", "#arton"
+        )
+        w.toggle()
+        first, second = self.store.products()
+        self.assertEqual(w.monitor_button.cget("text"), "Остановить")
+        self.assertTrue(w.enable_button.instate(["disabled"]))
+        w.tree.selection_set(str(first["id"]))
+        w.show_details()
+        self.assertEqual(w.enable_button.cget("text"), "Отключить товар")
+        w.enable_button.invoke()
+        self.assertFalse(self.store.product(first["id"])["enabled"])
+        self.assertTrue(self.store.product(second["id"])["enabled"])
+        self.assertEqual(self.store.setting("monitoring"), "1")
+        self.assertTrue(w.check_button.instate(["disabled"]))
+        self.assertEqual(w.enable_button.cget("text"), "Включить товар")
+        w.enable_button.invoke()
+        self.assertTrue(self.store.product(first["id"])["enabled"])
+        self.assertTrue(w.check_button.instate(["!disabled"]))
+        with patch.object(w, "submit") as submit:
+            w.open_card()
+            submit.assert_called_once_with("open", first["id"])
+        w.monitor_button.invoke()
+        self.assertEqual(self.store.setting("monitoring"), "0")
+        self.assertTrue(all(p["enabled"] for p in self.store.products()))
+
+    def test_filters_error_counts_and_numeric_sort_with_unknown_price(self):
+        w = self.window
+        self.store.add(
+            [
+                parse_ref("111", "wb"),
+                parse_ref("222", "ozon"),
+                parse_ref("333", "wb"),
+                parse_ref("444", "ozon"),
+            ],
+            "Краска",
+            "#arton",
+        )
+        with self.store.db() as db:
+            db.execute(
+                "UPDATE products SET status='Ошибка',issue='Таймаут' WHERE article IN ('111','444')"
+            )
+            db.execute("UPDATE products SET enabled=0 WHERE article='444'")
+            db.execute(
+                "UPDATE products SET status='Проверено',price=19000 WHERE article='222'"
+            )
+            db.execute(
+                "UPDATE products SET status='Проверено',price=100000 WHERE article='333'"
+            )
+        w.refresh()
+        self.assertEqual(str(w.metrics["wb"].cget("text")), "1")
+        self.assertEqual(str(w.metrics["ozon"].cget("text")), "0")
+
+        def articles():
+            return [w.tree.set(iid, "article") for iid in w.tree.get_children()]
+
+        w.sort_products("price")
+        self.assertEqual(articles()[:2], ["222", "333"])
+        w.sort_products("price")
+        w.refresh()
+        self.assertEqual(articles()[:2], ["333", "222"])
+        w.state_filter.set("С ошибками")
+        self.assertEqual(articles(), ["111"])
+        w.market.set("Ozon")
+        self.assertEqual(articles(), [])
+        w.state_filter.set("Ниже порога")
+        self.assertEqual(articles(), ["222"])
+        w.tag_filter.set("#2arton")
+        self.assertEqual(articles(), [])
+        w.reset_filters()
+        self.assertEqual(len(articles()), 4)
