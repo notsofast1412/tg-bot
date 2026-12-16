@@ -69,6 +69,19 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(self.store.setting("auto_open_chrome"), "0")
         self.assertEqual(self.store.setting("monitoring", "0"), "0")
 
+    def test_site_shortcuts_work_without_selection_and_ignore_the_selected_market(self):
+        with patch.object(self.window, "submit") as submit:
+            for key, button in self.window.verification_buttons.items():
+                button.invoke()
+                submit.assert_called_once_with(*key)
+                submit.reset_mock()
+            self.assertEqual(len(self.window.verification_buttons), 4)
+            self.store.add([parse_ref("123", "wb")], "Paint", "#arton")
+            self.window.refresh()
+            self.window.tree.selection_set(self.window.tree.get_children()[0])
+            self.window.verification_buttons["open_site", "ozon"].invoke()
+            submit.assert_called_once_with("open_site", "ozon")
+
     def test_single_check_uses_the_selected_product(self):
         self.store.add(
             [parse_ref("123", "wb"), parse_ref("456", "wb")], "Краска", "#arton"

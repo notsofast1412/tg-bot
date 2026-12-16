@@ -1,10 +1,11 @@
 import os
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from paintwatch.domain import Snapshot, parse_ref
+from paintwatch.domain import PriceError, Snapshot, parse_ref
 from paintwatch.platform import SecretStore
 from paintwatch.store import Store
 from paintwatch.worker import Worker
@@ -89,6 +90,75 @@ class ChromeRecoveryTests(unittest.TestCase):
         self.assertEqual(self.launch.call_count, 1)
         self.check(110)
         self.assertEqual(self.launch.call_count, 2)
+
+
+class SiteVerificationTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.store = Store(directory.name)
+        self.worker = Worker(self.store, SecretStore(directory.name))
+        for market in ("wb", "ozon"):
+            self.store.cooldown(market, int(time.time()) + 300, "access")
+
+    async def test_open_without_products_never_resumes_either_market(self):
+        with patch("paintwatch.worker.open_normal_browser") as launch:
+            for market, url in (
+                ("ozon", "https://www.ozon.ru/"),
+                ("wb", "https://www.wildberries.ru/"),
+            ):
+                await self.worker.command(None, "open_site", market)
+                launch.assert_called_once_with(url)
+                launch.reset_mock()
+            with self.assertRaises(ValueError):
+                await self.worker.command(None, "open_site", "https://example.org")
+            launch.assert_not_called()
+        for market in ("wb", "ozon"):
+            self.assertGreater(
+                int(self.store.setting(f"cooldown_{market}")), time.time()
+            )
+
+    async def test_resume_only_enabled_access_failures_on_requested_site(self):
+        self.store.add(
+            [parse_ref(str(n), "wb") for n in range(100, 105)]
+            + [parse_ref("105", "ozon")],
+            "Paint",
+            "#arton",
+        )
+        ids = {int(p["article"]): p["id"] for p in self.store.products()}
+        for n in (100, 101, 102, 105):
+            self.store.failure(ids[n], PriceError("CAPTCHA", code="access"), 500)
+        self.store.enable(ids[102], False)
+        self.store.failure(ids[103], PriceError("Timeout"), 500)
+        self.store.record(
+            ids[104],
+            Snapshot(parse_ref("104", "wb"), "Paint", None, available=False),
+            500,
+        )
+        before = {n: self.store.product(pid)["next_check"] for n, pid in ids.items()}
+        await self.worker.command(None, "resume_site", "wb")
+        self.assertEqual(self.store.setting("cooldown_wb"), "0")
+        self.assertGreater(int(self.store.setting("cooldown_ozon")), time.time())
+        for n, pid in ids.items():
+            self.assertEqual(
+                self.store.product(pid)["next_check"],
+                0 if n in (100, 101) else before[n],
+            )
+        self.assertEqual(self.store.setting("monitoring", "0"), "0")
+        await self.worker.command(None, "resume_site", "ozon")
+        self.assertEqual(self.store.product(ids[105])["next_check"], 0)
+
+    async def test_manual_site_confirmation_keeps_http_429_and_schedule(self):
+        self.store.add([parse_ref("123", "ozon")], "Paint", "#arton")
+        pid = self.store.products()[0]["id"]
+        self.store.failure(pid, PriceError("CAPTCHA", code="access"), 500)
+        before = self.store.product(pid)["next_check"]
+        until = int(time.time()) + 1200
+        self.store.cooldown("ozon", until, "rate_limit")
+        with self.assertRaisesRegex(ValueError, "429"):
+            await self.worker.command(None, "resume_site", "ozon")
+        self.assertEqual(self.store.setting("cooldown_ozon"), str(until))
+        self.assertEqual(self.store.product(pid)["next_check"], before)
 
 
 class WorkerTests(unittest.IsolatedAsyncioTestCase):

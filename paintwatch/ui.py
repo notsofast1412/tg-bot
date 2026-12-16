@@ -183,6 +183,21 @@ class Window:
             style="Primary.TButton",
             command=self.scan_all,
         ).pack(side="left")
+        self.verification_buttons = {}
+        for market, label in (("wb", "WB"), ("ozon", "Ozon")):
+            group = ttk.Frame(scan_bar)
+            group.pack(side="right", padx=(10, 0))
+            for command, title in (
+                ("open_site", f"Капча {label}"),
+                ("resume_site", f"Прошёл {label}"),
+            ):
+                button = ttk.Button(
+                    group,
+                    text=title,
+                    command=lambda c=command, m=market: self.submit(c, m),
+                )
+                button.pack(side="left")
+                self.verification_buttons[command, market] = button
         self.scan_status = tk.StringVar()
         ttk.Label(scan_bar, textvariable=self.scan_status, style="Muted.TLabel").pack(
             side="left", padx=12

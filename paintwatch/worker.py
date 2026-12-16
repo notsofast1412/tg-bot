@@ -13,6 +13,12 @@ from .platform import chrome_window_open, open_normal_browser
 from .telegram import Telegram, TelegramError, deliver
 
 
+VERIFICATION_SITES = {
+    "ozon": ("Ozon", "https://www.ozon.ru/"),
+    "wb": ("WB", "https://www.wildberries.ru/"),
+}
+
+
 class Worker:
     def __init__(self, store, vault, bridge=None):
         self.store = store
@@ -51,6 +57,15 @@ class Worker:
             )
 
     async def command(self, collector, command, value):
+        if command in ("open_site", "resume_site"):
+            if value not in VERIFICATION_SITES:
+                raise ValueError("Неизвестная площадка")
+            label, url = VERIFICATION_SITES[value]
+            if command == "open_site":
+                open_normal_browser(url)
+                return f"Открыт сайт {label}. После проверки нажмите «Прошёл {label}»"
+            count = self.store.resume_market_after_verification(value)
+            return f"Проверка на {label} подтверждена. Карточек для повторной проверки — {count}"
         if command == "open":
             p = self.store.product(value)
             if p:

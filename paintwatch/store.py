@@ -528,6 +528,35 @@ class Store:
                 ],
             )
 
+    @staticmethod
+    def _clear_verification_pause(db, market):
+        if market not in ("wb", "ozon"):
+            raise ValueError("Неизвестная площадка")
+        current = dict(
+            db.execute(
+                "SELECT key,value FROM settings WHERE key IN (?,?)",
+                (f"cooldown_{market}", f"cooldown_reason_{market}"),
+            ).fetchall()
+        )
+        if (
+            current.get(f"cooldown_reason_{market}") == "rate_limit"
+            and int(current.get(f"cooldown_{market}", "0")) > time.time()
+        ):
+            raise ValueError("Пауза HTTP 429 ещё действует. Дождитесь окончания")
+        db.executemany(
+            "INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [(f"cooldown_{market}", "0"), (f"cooldown_reason_{market}", "")],
+        )
+
+    def resume_market_after_verification(self, market):
+        with self.session(immediate=True) as db:
+            self._clear_verification_pause(db, market)
+            return db.execute(
+                "UPDATE products SET next_check=0 WHERE market=? AND enabled=1 "
+                "AND status='Нужна ручная проверка'",
+                (market,),
+            ).rowcount
+
     def resume_after_verification(self, pid):
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -537,21 +566,7 @@ class Store:
             if not row:
                 return
             market = row["market"]
-            current = dict(
-                db.execute(
-                    "SELECT key,value FROM settings WHERE key IN (?,?)",
-                    (f"cooldown_{market}", f"cooldown_reason_{market}"),
-                ).fetchall()
-            )
-            if (
-                current.get(f"cooldown_reason_{market}") == "rate_limit"
-                and int(current.get(f"cooldown_{market}", "0")) > time.time()
-            ):
-                raise ValueError("Пауза HTTP 429 ещё действует; дождитесь окончания")
-            db.executemany(
-                "INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                [(f"cooldown_{market}", "0"), (f"cooldown_reason_{market}", "")],
-            )
+            self._clear_verification_pause(db, market)
             db.execute("UPDATE products SET next_check=0 WHERE id=?", (pid,))
 
     def record(self, pid, snapshot, interval, now=None, *, connection=None):
