@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<title>Сверка цены Ozon</title>
+<style>
+* {box-sizing:border-box}
+body {width:364px;margin:0;background:#f4f7fb;color:#16253d;font:14px/1.4 system-ui}
+main {padding:16px 18px}
+h1 {font-size:19px;margin:0 0 12px;display:flex;align-items:center;justify-content:space-between}
+small,footer {font-size:12px;font-weight:400;color:#485f7a}
+p {margin:10px 0 8px}
+button,input {font:inherit;border-radius:7px;padding:9px 12px}
+button {font-weight:600;border:0;background:#134ac3;color:white;width:100%;cursor:pointer}
+button:disabled {opacity:.5;cursor:default}
+button:enabled:hover {background:#103c9f}
+#saved,#result,#manual {margin:9px 0;white-space:pre-line;border-radius:8px;overflow-wrap:anywhere}
+#saved,#result {padding:9px 11px;background:white}
+#saved:empty,#result:empty {display:none}
+#result {border-left:4px solid #c7830a}
+#result.ok {border-color:#208153}
+#manual {background:#fffaed;padding:12px;white-space:normal;border:1px solid #f0d695}
+#reason {margin:0 0 8px;font-size:13px}
+label {display:block;font-weight:600;font-size:13px}
+.row {display:flex;gap:8px;margin-top:6px}
+input {min-width:0;flex:1;border:1px solid #889bb8;background:white;color:#16253d}
+input:focus {outline:2px solid #3162d4;outline-offset:1px}
+#saveManual {width:auto}
+footer {margin-top:12px}
+</style>
+<main>
+<h1>Сверка цены Ozon <small>Тест 0.1.1</small></h1>
+<p><b>1.</b> Открой первый товар и дождись цены по карте.</p>
+<button id="remember" disabled>Запомнить цену с экрана</button>
+<form id="manual" hidden>
+<p id="reason"></p>
+<label for="amount">Цена по карте за весь товар, ₽</label>
+<div class="row">
+<input id="amount" type="text" inputmode="decimal" maxlength="20" autocomplete="off" placeholder="Сумма в рублях">
+<button id="saveManual" type="submit">Сохранить</button>
+</div>
+</form>
+<div id="saved"></div>
+<p><b>2.</b> Открой <b>другой товар</b> Ozon и проверь цену первого в течение 5 минут.</p>
+<button id="compare" disabled>Сравнить с ответом Ozon</button>
+<div id="result" role="status" aria-live="polite"></div>
+<footer>Оставь это окно открытым до ответа. Тест не меняет данные PaintWatch.</footer>
+</main>
+<script src="popup.js"></script>
+</html>

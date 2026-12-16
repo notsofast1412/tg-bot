@@ -1,0 +1,23 @@
+name: Publish PaintWatch Ozon comparison 0.1.1
+on:
+  push:
+    branches: [delivery/paintwatch-ozon-compare-011]
+permissions:
+  contents: write
+jobs:
+  publish:
+    if: github.repository == 'notsofast1412/tg-bot'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Add verified diagnostic ZIP to PaintWatch 0.4.30
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag=paintwatch-0.4.30-test
+          test "$(gh api "repos/$GH_REPO/releases/tags/$tag" --jq .id)" = "484904445"
+          gh api "repos/$GH_REPO/git/blobs/808b1a180ac24eb7a26bcbeb069253cd3ea3ee48" --jq .content | base64 --decode > 'PaintWatch-Ozon-Compare-0.1.1.zip'
+          echo '3a2193e60f94d6d1a49ad2ee479c46b00d11bf7e647328406e3cb5111745f79e  PaintWatch-Ozon-Compare-0.1.1.zip' | sha256sum -c -
+          gh release upload "$tag" 'PaintWatch-Ozon-Compare-0.1.1.zip'
