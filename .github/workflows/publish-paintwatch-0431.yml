@@ -1,0 +1,24 @@
+name: Publish PaintWatch 0.4.31 Windows test archive
+on:
+  push:
+    branches: [delivery/paintwatch-0.4.31-windows]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download the verified build and attach it to its prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          file=PaintWatch-0.4.31-Windows-x64.zip
+          gh api "repos/$GH_REPO/actions/artifacts/17012631925/zip" > "$file"
+          echo "85e5fffd1f5dec29231678c471d34b421bdb7bc8c7867b8a6453714012bdd7a0  $file" | sha256sum -c -
+          gh release create paintwatch-0.4.31-test "$file" \
+            --target 9577ee1c23864e16bc77c07eebbbafa9958c28e9 \
+            --prerelease --latest=false --title 'PaintWatch 0.4.31 для Windows x64 — тестовая сборка' \
+            --notes 'В таблицах можно перемещать столбцы за заголовок и менять их ширину. Раскладка сохраняется. Добавлены фильтры, сортировка товаров и сводка с раздельными ошибками WB и Ozon. Верхняя кнопка управляет мониторингом, нижняя включает или отключает выбранный товар. Для капчи остались отдельные подтверждения WB и Ozon. Для обновления завершите PaintWatch через «Выход», распакуйте весь архив в отдельную папку и запустите PaintWatch.exe под прежней учётной записью Windows. База остаётся на месте. Расширение Chrome 0.4.27 менять не нужно.'
