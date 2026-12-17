@@ -5,7 +5,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 function popup(reply, {tabs, scripting} = {}) {
   const calls = [], saved = [], elements = {};
-  for (const id of ['key', 'status', 'cleanupResult', 'lightweight', 'autoCleanup', 'cleanup', 'connect', 'check', 'open', 'diagnose', 'report']) {
+  for (const id of ['key', 'status', 'cleanupResult', 'lightweight', 'autoCleanup', 'cleanup', 'connect', 'check', 'open', 'diagnose', 'health', 'report']) {
     elements[id] = {value: '', textContent: '', hidden: true, focus() {}, select() { this.selected = true; }};
   }
   const context = vm.createContext({URL, document: {getElementById: id => elements[id]},
@@ -99,4 +99,12 @@ test('cleanup button requests a paused sweep and displays a rejected request', a
   const rejected = popup({error: 'Сначала подключите расширение'});
   await rejected.elements.cleanup.onclick();
   assert.match(rejected.elements.status.textContent, /Сначала подключите/);
+});
+
+test('monitoring diagnostics work without an active marketplace tab', async () => {
+  const e = popup('Ozon · площадка на паузе');
+  await e.elements.health.onclick();
+  assert.equal(e.calls[0].type, 'paintwatch.health');
+  assert.equal(e.elements.report.hidden, false);
+  assert.match(e.elements.report.value, /Ozon/);
 });

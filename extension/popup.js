@@ -78,3 +78,13 @@ document.getElementById('diagnose').onclick = async () => {
     report.focus(); report.select();
   } catch { report.value = 'Расширение не вернуло отчёт. Откройте меню PaintWatch заново на странице товара и повторите. Приложение для диагностики не требуется'; }
 };
+
+document.getElementById('health').onclick = async () => {
+  const report = document.getElementById('report');
+  report.hidden = false;
+  report.value = 'Проверяю очередь…';
+  try {
+    report.value = await chrome.runtime.sendMessage({type: 'paintwatch.health'}) || 'Нет ответа расширения';
+    report.focus(); report.select();
+  } catch { report.value = 'Расширение не ответило'; }
+};

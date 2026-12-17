@@ -15,7 +15,7 @@
     const navigationStatus = performance.getEntriesByType('navigation')[0]?.responseStatus;
     if (navigationStatus === 429) return error('Страница просит снизить частоту (HTTP 429)', 'rate_limit', 60);
     if ([401, 403, 498].includes(navigationStatus)) return error(`Страница ограничила доступ (HTTP ${navigationStatus})`, 'access');
-    if (current.market === 'wb' && navigationStatus >= 400) return error(`Страница вернула HTTP ${navigationStatus}`);
+    if (navigationStatus >= 500 || navigationStatus === 408 || (current.market === 'wb' && navigationStatus >= 400)) return error(`Страница вернула HTTP ${navigationStatus}`);
     // Leave a small margin for replying before the background worker's hard deadline.
     const deadline = Math.min(job.deadline ? job.deadline - Math.min(150, (job.timeout_ms || 20000) * 0.05) : Date.now() + 20000, Date.now() + 120000);
     if (job.documentId && job.documentId !== documentId) return error('Документ карточки уже изменился');
@@ -160,8 +160,8 @@
         }
         return error(`Резервный API ${current.market.toUpperCase()} вернул ответ без данных JSON (HTTP ${response.status}); цена не подтверждена`);
       }
-      const data = parser.cleanOzon(raw, current.article);
-      return data ? {kind: 'json', data} : error('SKU и тип цены в ответе не подтверждены');
+      const data = parser.cleanOzon(raw, current.article, job.seller);
+      return data ? {kind: 'json', data} : error('Ozon не подтвердил артикул, продавца или цену по карте');
     } catch { return error('Не удалось прочитать цену в браузере'); }
     finally { clearTimeout(timer); }
   }

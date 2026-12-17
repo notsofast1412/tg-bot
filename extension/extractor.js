@@ -32,22 +32,34 @@
   function json(raw) {
     try { return typeof raw === 'string' ? JSON.parse(raw) : raw; } catch { return null; }
   }
-  function cleanOzon(data, article) {
+  function cleanOzon(data, article, expectedSeller = '') {
     const widgets = data && data.widgetStates;
     if (!widgets || typeof widgets !== 'object') return null;
     const out = {};
-    let identity = false;
+    const matches = [], prices = [];
     for (const [key, raw] of Object.entries(widgets)) {
+      if (!key.startsWith('webStickyProducts-') && !key.startsWith('webPrice-')) continue;
       const value = json(raw);
       if (!value || typeof value !== 'object') continue;
       if (key.startsWith('webStickyProducts-') && String(value.sku ?? value.id) === article && typeof value.name === 'string') {
         out[key] = {sku: article, name: value.name.slice(0, 300), seller: {link: String(value.seller?.link || '').slice(0, 500)}};
-        identity = true;
+        matches.push(out[key]);
       } else if (key.startsWith('webPrice-')) {
         out[key] = {cardPrice: value.cardPrice, currency: value.currency || 'RUB', isAvailable: value.isAvailable};
+        prices.push(out[key]);
       }
     }
-    return identity && Object.keys(out).some(k => k.startsWith('webPrice-')) ? {widgetStates: out} : null;
+    // An incomplete fallback must not stop the observer while Chrome renders
+    // a valid price. The desktop still checks SKU, seller, currency and amount.
+    if (matches.length !== 1 || !matches[0].name.trim() || prices.length !== 1) return null;
+    const offer = prices[0];
+    if (offer.isAvailable !== false) {
+      const seller = matches[0].seller.link.match(/\/seller\/(?:[^/]*-)?(\d+)\/?/)?.[1];
+      if (expectedSeller && seller !== String(expectedSeller)) return null;
+      if (!['RUB', '₽'].includes(offer.currency) || typeof offer.cardPrice !== 'string' ||
+          cardAmount(offer.cardPrice.replace(/RUB\s*$/, '₽')) === null) return null;
+    }
+    return {widgetStates: out};
   }
   function cleanWb(data, article) {
     const products = data?.products || data?.data?.products;

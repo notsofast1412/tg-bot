@@ -638,3 +638,163 @@ test('three failed sweeps defer cleanup while monitoring continues with a keeper
   assert.equal(e.calls.filter(c => c.url.endsWith('/result')).length, 1);
   assert.ok([...e.tabs.values()].some(t => t.url === keeperUrl));
 });
+
+test('a timeout closes the hung tab even before PaintWatch acknowledges its result', async () => {
+  const clock = new FakeClock(), e = environment({clock, hold: true, timeout: 100});
+  const fetch = e.context.fetch;
+  let accept;
+  e.context.fetch = async (...args) => {
+    const response = await fetch(...args);
+    if (!args[0].endsWith('/result')) return response;
+    return new Promise(resolve => { accept = () => resolve(response); });
+  };
+  await e.context.tick(); await clock.advance(100);
+  assert.equal(typeof accept, 'function');
+  assert.equal(e.closed.length, 1);
+  assert.equal(e.tabs.size, 1);
+  accept(); await e.settle();
+  e.pending.shift()(); await flush();
+  assert.equal(e.calls.filter(c => c.url.endsWith('/result')).length, 1);
+});
+
+test('a timed out background check with no current URL still closes by its owned tab ID', async () => {
+  for (const url of [undefined, '', 'about:blank', 'chrome-error://chromewebdata/']) {
+    const clock = new FakeClock(), e = environment({clock, hold: true, timeout: 100});
+    await e.context.tick(); await flush();
+    const id = e.changed[0][0];
+    e.tabs.set(id, {id, url, active: false, windowId: 1});
+    e.tabs.set(999, {id:999, active:false, windowId:1});
+    await clock.advance(100); await e.settle();
+    assert.deepEqual(e.closed, [id]);
+    assert.ok(e.tabs.has(999));
+    assert.ok([...e.tabs.values()].some(t => t.url === keeperUrl));
+  }
+});
+
+test('a transient tab lookup error cannot erase the only record of a check', async () => {
+  const e = environment({hold:true});
+  await e.context.tick(); await flush();
+  const id = e.changed[0][0];
+  const get = e.context.chrome.tabs.get;
+  e.context.chrome.tabs.get = async () => {throw Error('Chrome busy');};
+  e.pending.shift()(); await e.settle();
+  e.context.chrome.tabs.get = get;
+  await e.context.tick(); await flush();
+  assert.deepEqual(e.closed, [id]);
+});
+
+test('an unacknowledged result is not resubmitted as a card error', async () => {
+  const e = environment();
+  const fetch = e.context.fetch;
+  e.context.fetch = async (...args) => {
+    const response = await fetch(...args);
+    if (args[0].endsWith('/result')) throw Error('lost response');
+    return response;
+  };
+  await e.context.tick(); await e.settle();
+  const sent = e.calls.filter(c => c.url.endsWith('/result'));
+  assert.equal(sent.length, 1); assert.equal(sent[0].body.price, 35000);
+  assert.equal(e.closed.length, 1);
+});
+
+test('a failed timeout close is retried without stacking extra tabs or blocking free slots', async () => {
+  const clock = new FakeClock(), e = environment({clock, count: 5, parallelism: 2, hold: true, timeout: 100});
+  const remove = e.context.chrome.tabs.remove;
+  let busy = true;
+  await e.context.tick(); await flush();
+  const id = e.changed[0][0];
+  e.context.chrome.tabs.remove = async target => {
+    if (target === id && busy) return; // API acknowledges removal, renderer is still around
+    return remove(target);
+  };
+  await clock.advance(100); await e.settle();
+  assert.ok(e.tabs.has(id)); assert.ok(e.session['check_tab_' + id]);
+  await e.context.tick(); await flush();
+  assert.equal(e.changed.length, 3);
+  assert.equal(e.tabs.size, 3);
+  assert.match(await e.message({type:'paintwatch.health'}), /Повторное закрытие — 1/);
+  busy = false;
+  await e.context.tick(); await flush();
+  assert.ok(!e.tabs.has(id)); assert.ok(!e.session['check_tab_' + id]);
+  // The retry runs alongside dispatch. The next pass sees the freed slot.
+  await e.context.tick(); await flush();
+  assert.equal(e.changed.length, 4);
+  for (const done of e.pending.splice(0)) done();
+  await e.settle();
+  assert.equal(e.tabs.size, 1);
+});
+
+test('a hidden URL in a pinned, active or moved tab does not justify closing it', async () => {
+  for (const change of [{pinned:true}, {active:true}, {windowId:2}]) {
+    const clock = new FakeClock(), e = environment({clock, hold:true, timeout:100});
+    await e.context.tick(); await flush();
+    const id = e.changed[0][0];
+    e.tabs.set(id, {id, windowId:1, ...change});
+    await clock.advance(100); await e.settle();
+    assert.ok(e.tabs.has(id));
+    assert.deepEqual(e.closed, []);
+  }
+});
+
+test('initial openings ramp up to the configured 20 and never exceed the shared limit', async () => {
+  const clock = new FakeClock(), e = environment({clock, parallelism:20, count:25, timeout:20000, hold:true});
+  for (let i = 1; i <= 5; i++) {
+    await e.context.tick(); await flush();
+    assert.equal(e.pending.length, i * 4);
+    await e.context.tick(); await flush();
+    assert.equal(e.pending.length, i * 4);
+    await clock.advance(250);
+  }
+  await e.context.tick(); await flush();
+  assert.equal(e.pending.length, 20);
+  assert.equal(e.tabs.size, 21);
+  for (const done of e.pending.splice(0)) done();
+  await e.settle();
+  assert.equal(e.tabs.size, 1);
+});
+
+test('stale busy slot zero cannot starve the only ready job', async () => {
+  const e = environment({parallelism: 3, ready:1, count:1});
+  const fetch = e.context.fetch;
+  e.context.fetch = async (url, options) => {
+    if (url.endsWith('/next') && JSON.parse(options.body).slot === 0) {
+      return {ok:true,json:async()=>({job:null})};
+    }
+    return fetch(url, options);
+  };
+  await e.context.tick(); await e.settle();
+  await e.context.tick(); await e.settle();
+  assert.equal(e.closed.length,1);
+  assert.equal(e.calls.find(c=>c.url.endsWith('/next')).body.slot,1);
+});
+
+test('the health report separates issues, expires samples and does not leak job details', async () => {
+  const clock = new FakeClock(), e = environment({clock, timeout:100, hold:true});
+  await e.context.tick(); await clock.advance(100); await e.settle();
+  const report = await e.message({type:'paintwatch.health'});
+  assert.match(report, /Ozon · проверок 1, проблем 1/);
+  assert.match(report, /тайм-аут, чтение цены — 1/);
+  assert.match(report, /WB · проверок 0, проблем 0/);
+  assert.doesNotMatch(report, /lease|fixture|product|https?:/i);
+  await clock.advance(300001);
+  assert.doesNotMatch(await e.message({type:'paintwatch.health'}), /тайм-аут/);
+});
+
+test('a scheduled sweep with only owned checks and a keeper does not drain the queue', async () => {
+  const clock = new FakeClock(), e = environment({clock, count:3, parallelism:2, hold:true});
+  await e.context.tick(); await flush();
+  e.pending.shift()(); await flush();
+  e.local.cleanupNextAt = clock.now;
+  await e.context.tick(); await flush();
+  assert.equal(e.pending.length,2);
+  assert.equal(e.local.cleanupNextAt, clock.now+CLEANUP_INTERVAL);
+  assert.equal(e.local.lastCleanupClosed,0);
+  assert.equal(e.tabs.size,3);
+  e.local.cleanupRequested=true;
+  await e.context.tick();
+  assert.equal(e.local.cleanupRequested,true);
+  for (const done of e.pending.splice(0)) done();
+  await e.settle(); await e.context.tick();
+  assert.equal(e.local.cleanupRequested,false);
+  assert.equal(e.tabs.size,1);
+});

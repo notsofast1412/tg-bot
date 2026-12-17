@@ -179,3 +179,27 @@ test('unrelated updates are cheap and cannot delay an incoming price', async () 
   assert.equal(e.result().price, 27800);
   assert.equal(e.clock.timers.size, 0);
 });
+
+test('an incomplete Ozon response must not preempt a later verified card price', async () => {
+  const sticky = {sku:'196525150', name:'Paint'};
+  for (const price of [{price:'446 ₽'}, {cardPrice:'0 ₽'}, {cardPrice:'380 ₽',currency:'USD'}]) {
+    const body = JSON.stringify({widgetStates:{'webStickyProducts-1': sticky, 'webPrice-1': price}});
+    const {requests,result} = await collect({body, mutate:true, mutationDelay:70});
+    assert.equal(requests, 1);
+    assert.equal(result.kind, 'visible');
+    assert.equal(result.price, 38000);
+  }
+});
+
+test('Ozon server errors release the check without a redundant fallback', async () => {
+  const {requests, result} = await collect({navigation: 503});
+  assert.equal(requests, 0); assert.match(result.error, /HTTP 503/);
+});
+test('a valid card price or explicit unavailability remains usable in the Ozon fallback', async () => {
+  for (const offer of [{cardPrice:'655 ₽'}, {isAvailable:false}]) {
+    const body = JSON.stringify({widgetStates:{'webStickyProducts-1':{sku:'196525150',name:'Paint'},'webPrice-1':offer}});
+    const {requests,result} = await collect({body});
+    assert.equal(requests, 1); assert.equal(result.kind, 'json');
+    assert.equal(result.data.widgetStates['webPrice-1'].cardPrice, offer.cardPrice);
+  }
+});
