@@ -1,0 +1,24 @@
+name: Publish PaintWatch 0.4.34 Windows test archive
+on:
+  push:
+    branches: [delivery/paintwatch-0.4.34-windows]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download the verified build and attach it to its prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          file=PaintWatch-0.4.34-Windows-x64.zip
+          gh api "repos/$GH_REPO/actions/artifacts/17108300371/zip" > "$file"
+          echo "70b56048f98f927ddffc839fcaea32f36e8e659ee3a4e7e7c4132c5a2736a21a  $file" | sha256sum -c -
+          gh release create paintwatch-0.4.34-test "$file" \
+            --target f9c47e2e65097d071294a859a53e20c7dcb8008d \
+            --prerelease --latest=false --title 'PaintWatch 0.4.34 для Windows x64 — тестовая сборка' \
+            --notes 'Версия 0.4.34 для Windows поставляется с неизменённым расширением Chrome 0.4.32. В Telegram кнопка «Статус» показывает сводку WB и Ozon и ресурсы ВМ, /details открывает подробности. Цена за баллончик рассчитывается по начальным цифрам тега. Для #6arton делим стоимость набора на 6, для #molotow400 учитываем один баллончик. Пороги и история относятся ко всей карточке. В таблице новый столбец можно включить через «Столбцы». Сделайте резервную копию, завершите программу через «Выход», распакуйте архив целиком и запустите PaintWatch.exe под прежней учётной записью Windows. Если расширение 0.4.32 уже подключено, сохраните его папку. Повторное подключение не требуется.'
