@@ -1,0 +1,24 @@
+name: Publish PaintWatch 0.4.33 Windows test archive
+on:
+  push:
+    branches: [delivery/paintwatch-0.4.33-windows]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download the verified build and attach it to its prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          file=PaintWatch-0.4.33-Windows-x64.zip
+          gh api "repos/$GH_REPO/actions/artifacts/17103847094/zip" > "$file"
+          echo "036ee600295d9fd280276744de612ccb624418216a53ada784e7a87cb4a4ceb2  $file" | sha256sum -c -
+          gh release create paintwatch-0.4.33-test "$file" \
+            --target e4ff6697b8c793775cf8807c2f8a9db8ded0ff19 \
+            --prerelease --latest=false --title 'PaintWatch 0.4.33 для Windows x64 — тестовая сборка' \
+            --notes 'Обновите приложение и расширение до версии 0.4.33. Сделайте резервную копию, завершите PaintWatch через «Выход», распакуйте архив целиком и запустите PaintWatch.exe под прежней учётной записью Windows. На chrome://extensions обновите расширение из папки extension. При смене пути отключите старую копию, загрузите новую папку и подключите её кодом из настроек. Включить авторежим можно в настройках флажком «Авто до указанного лимита». Ручной режим сохраняется по умолчанию. Приложение восстанавливает задания после перезапуска расширения и показывает ресурсы в «Статистике» и в Telegram. Предупреждение о простое более трёх минут можно отключить. Полная очистка настраивается в расширении, по умолчанию раз в 30 минут. Она может закрыть личные вкладки, поэтому используйте отдельный профиль. Для ручной проверки держите вкладку WB или Ozon активной.'
