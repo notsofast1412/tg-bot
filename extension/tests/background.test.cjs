@@ -638,3 +638,85 @@ test('three failed sweeps defer cleanup while monitoring continues with a keeper
   assert.equal(e.calls.filter(c => c.url.endsWith('/result')).length, 1);
   assert.ok([...e.tabs.values()].some(t => t.url === keeperUrl));
 });
+
+function withStatus(e, extra) {
+  const request = e.context.fetch;
+  e.context.fetch = async (url, options) => {
+    const response = await request(url,options);
+    if (!url.endsWith('/status')) return response;
+    const status = await response.json();
+    return {ok:true, json:async()=>({...status,...extra})};
+  };
+}
+test('scheduled sweep keeps selected cards, challenge paths and manual market verification', async () => {
+  const clock=new FakeClock(), e=environment({clock,monitoring:false,local:{cleanupMinutes:10}});
+  withStatus(e,{verification:['wb']});
+  const protectedTabs=[
+    {id:10,url:'https://www.ozon.ru/product/2/',active:true},
+    {id:11,url:'https://www.ozon.ru/captcha/'},
+    {id:12,url:'https://www.wildberries.ru/'}
+  ];
+  for(const tab of protectedTabs) e.tabs.set(tab.id,tab);
+  e.tabs.set(13,{id:13,url:'https://www.ozon.ru/product/3/'});
+  await e.context.tick();
+  assert.equal(e.local.cleanupNextAt,clock.now+600000);
+  await clock.advance(600000);
+  await e.context.tick();
+  assert.equal(e.local.lastCleanupClosed,1);
+  assert.equal(e.local.cleanupNextAt,clock.now+600000);
+  assert.deepEqual(e.closed,[13]);
+  assert.ok([...e.tabs.values()].some(t=>t.url===keeperUrl));
+  for(const tab of protectedTabs) assert.ok(e.tabs.has(tab.id));
+});
+test('manual sweep also preserves marketplace tabs on a paused site',async()=>{
+  const e=environment({local:{cleanupRequested:true}});
+  withStatus(e,{paused_markets:['ozon']});
+  e.tabs.set(90,{id:90,url:'https://www.ozon.ru/product/2/'});
+  await e.context.tick();
+  assert.ok(e.tabs.has(90));
+  assert.equal(e.local.cleanupRequested,false);
+});
+test('selecting a redirected tab for verification prevents closing it on completion',async()=>{
+  const e=environment({hold:true});
+  await e.context.tick();await flush();
+  const tab=e.tabs.get(e.changed[0][0]);
+  tab.active=true;tab.url='https://www.ozon.ru/captcha/';
+  e.pending.shift()();await e.settle();
+  assert.ok(e.tabs.has(tab.id));assert.equal(e.rules.size,0);
+});
+test('orphan sweep runs even when the app is offline and full cleanup is disabled',async()=>{
+  const clock=new FakeClock(),e=environment({clock,local:{autoCleanup:false}});
+  e.context.fetch=async()=>{throw Error('offline');};
+  await e.context.tick();
+  e.tabs.set(99,{id:99,url:keeperUrl+'#check-orphan',windowId:1});
+  e.tabs.set(98,{id:98,url:'https://www.ozon.ru/product/1/'});
+  await clock.advance(60000);await e.context.tick();
+  assert.deepEqual(e.closed,[99]);assert.ok(e.tabs.has(98));
+  assert.ok([...e.tabs.values()].some(t=>t.url===keeperUrl));
+});
+test('on restart recover only previous worker before taking new jobs',async()=>{
+  const e=environment({local:{client:'client-1',workerId:'worker-1'}});
+  withStatus(e,{recover_worker:true});
+  await e.context.tick();await e.settle();await e.context.tick();await e.settle();
+  const reclaim=e.calls.filter(c=>c.url.endsWith('/recover'));
+  assert.equal(reclaim.length,1);
+  assert.deepEqual(reclaim[0].body,{client:'client-1',previous:'worker-1'});
+  assert.notEqual(e.local.workerId,'worker-1');
+  const next=e.calls.find(c=>c.url.endsWith('/next'));
+  assert.ok(e.calls.indexOf(reclaim[0])<e.calls.indexOf(next));
+  assert.equal(next.body.worker,e.local.workerId);
+});
+test('stalled scheduler reload is throttled and skips verification and live jobs',async()=>{
+  const clock=new FakeClock(),e=environment({clock,count:0});
+  const status={stalled:true,idle_seconds:125,ready:1,verification:['wb']};
+  let reloads=0;
+  e.context.chrome.runtime.reload=()=>reloads++;
+  withStatus(e,status);
+  await e.context.tick();await e.settle(); assert.equal(reloads,0);
+  status.verification=[]; status.active=1;
+  await e.context.tick();assert.equal(reloads,0);
+  status.active=0;
+  await e.context.tick();assert.equal(reloads,1);
+  await e.context.tick();await e.settle();assert.equal(reloads,1);
+  await clock.advance(600000);await e.context.tick();assert.equal(reloads,2);
+});

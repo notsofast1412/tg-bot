@@ -136,6 +136,10 @@ class TelegramControl:
                     0,
                     "Расширение выбранного браузера не отвечает более 90 секунд. Проверьте браузер и подключение",
                 )
+            elif self.bridge and self.bridge.idle_seconds() >= 90:
+                issues.append(
+                    "Готовые задания ожидают запуска более 90 секунд. Проверьте расширение Chrome"
+                )
         for event in reversed(
             self.store.queue(states=("pending", "blocked", "uncertain"))
         ):
@@ -196,11 +200,19 @@ class TelegramControl:
                 if stats:
                     average = stats["average_seconds"]
                     p95 = stats["p95_seconds"]
+                    stock = status.get("stock_by_market", {}).get(key, 0)
                     speed += (
                         f"\n{title} · цен {stats['prices']} · закончились {stats['sold_out']} · сбоев {stats['failed']}"
                         f" · {stats['per_minute']}/мин · среднее {average if average is not None else '—'} с"
-                        f" · P95 {p95 if p95 is not None else '—'} с"
+                        f" · P95 {p95 if p95 is not None else '—'} с · сейчас нет в наличии {stock}"
                     )
+            if "resources" in status:
+                speed += f"\n{status['resources']}\nОсвобождено зависших заданий за сеанс — {status['recovered']}"
+                if status["stalled"]:
+                    speed += f"\nПростой очереди — {status['idle_seconds']} с"
+            limit = str(status.get("parallelism", self.store.parallelism()))
+            if status.get("auto_parallelism"):
+                limit += f" (авто до {status['maximum']}, {status['limit_reason']})"
             markets = status.get("active_by_market", {})
             distribution = (
                 f" · WB {markets['wb']}, Ozon {markets['ozon']}" if markets else ""
@@ -216,7 +228,7 @@ class TelegramControl:
                 f"Готовы к проверке: {status.get('eligible', status.get('ready', 0))}\n"
                 f"Разовый обход: осталось {status.get('manual', 0)}\n"
                 f"Интервал: {self.store.interval()} с (0 = непрерывно)\n"
-                f"Параллельно: {self.store.parallelism()}, лимит: {self.store.check_timeout()} с\n"
+                f"Параллельно: {limit}, лимит: {self.store.check_timeout()} с\n"
                 f"Проблем: {sum(card_errors.values()) + service_errors} · WB: {card_errors['wb']} · Ozon: {card_errors['ozon']} · Служебные: {service_errors}{speed}"
             )
         if command in ("/run", "/stop"):
@@ -293,6 +305,8 @@ class TelegramControl:
             if not 1 <= count <= 32:
                 raise ValueError("Допустимо 1–32 проверки")
             self.store.configure({"parallelism": count})
+            if self.store.setting("auto_parallelism", "0") == "1":
+                return f"Автоматически до {count}. Уже начатые проверки завершатся"
             return f"Параллельно: {count}. Уже начатые проверки завершатся"
         if command == "/add" and args:
             tag = args[0].casefold() if args[0].startswith("#") else None
@@ -479,6 +493,30 @@ class TelegramControl:
                         int(time.time()) + max(1, error.delay),
                     )
                 raise
+
+        # Alert only on a real, sustained backlog. No messages on a scheduled pause.
+        if self.bridge and self.bridge.idle_seconds() >= 180:
+            key = f"stall_alert_{owner}"
+            settings = self.store.settings(
+                {key: "0", "notify_stalls": "1", "collector": "extension"}
+            )
+            now = int(time.time())
+            if (
+                settings["notify_stalls"] == "1"
+                and settings["collector"] == "extension"
+                and int(settings[key]) <= now
+                and self.bridge.status(details=False)["idle_seconds"] >= 180
+            ):
+                self.store.configure({key: now + 1800})
+                try:
+                    await api.send(
+                        owner,
+                        "⚠️ PaintWatch · Есть доступные карточки, но проверки не запускаются уже 3 минуты. Проверьте окно Chrome и подключение расширения.",
+                    )
+                except TelegramError as error:
+                    if not error.uncertain:
+                        self.store.configure({key: now + max(60, error.delay)})
+                    raise
 
     async def run(self):
         api, fingerprint = None, None

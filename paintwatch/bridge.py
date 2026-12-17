@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 
 from .domain import WB_WALLET_MISSING, PriceError, Snapshot, parse_ref
 from .parsers import parse_ozon
+from .runtime import Limits, resource_summary
 
 
 class _LoopbackServer(ThreadingHTTPServer):
@@ -30,6 +31,8 @@ class BrowserBridge:
         self.started = time.time()
         self.recent = deque(maxlen=4096)
         self.last_market = None
+        self.limits = Limits()
+        self.verifying = {}
 
     def touch(self):
         with self.seen_lock:
@@ -83,12 +86,24 @@ class BrowserBridge:
                 {
                     "monitoring": "0",
                     "parallelism": "4",
+                    "auto_parallelism": "0",
                     "cooldown_ozon": "0",
                     "cooldown_wb": "0",
                 },
                 connection=db,
             )
-            capacity = max(1, min(32, int(settings["parallelism"])))
+            with self.lock:
+                capacity = self.limits.capacity(settings)
+                maximum, auto = self.limits.config
+                stalled = self.limits.stalled
+                idle = (
+                    int(time.monotonic() - self.limits.idle_since)
+                    if self.limits.idle_since is not None
+                    else 0
+                )
+                protected = [
+                    m for m, until in self.verifying.items() if until > time.monotonic()
+                ]
             monitoring = settings["monitoring"] == "1"
             by_market = self.active_by_market(db, now)
             active = sum(by_market.values())
@@ -113,6 +128,12 @@ class BrowserBridge:
                 "monitoring": monitoring or manual > 0,
                 "manual": manual,
                 "parallelism": capacity,
+                "maximum": maximum,
+                "auto_parallelism": auto,
+                "stalled": stalled and bool(ready) and not active,
+                "idle_seconds": idle if ready and not active else 0,
+                "recover_worker": True,
+                "verification": protected,
                 "active": active,
                 "active_by_market": by_market,
                 "paused_markets": [
@@ -131,7 +152,18 @@ class BrowserBridge:
             coverage = db.execute(
                 "SELECT COUNT(CASE WHEN status<>'Товар закончился' THEN 1 END) regular,COALESCE(SUM(last_success IS NULL),0) unchecked,MIN(last_success) oldest FROM products WHERE enabled=1"
             ).fetchone()
+            status["stock_by_market"] = dict(
+                db.execute(
+                    "SELECT market, COUNT(*) FROM products WHERE enabled=1 AND status='Товар закончился' GROUP BY market"
+                )
+            )
         with self.lock:
+            limits = self.limits
+            status["resources"] = resource_summary(
+                limits.resources, int(time.monotonic() - limits.started)
+            )
+            status["limit_reason"] = limits.reason
+            status["recovered"] = limits.reclaimed
             samples = [sample for sample in self.recent if sample[0] >= now - 300]
         window = max(1, min(300, now - int(self.started)))
         total = self.summarize(samples, window)
@@ -174,6 +206,7 @@ class BrowserBridge:
                 )
                 self.timing(json.loads(old["payload"]), False)
             self.release(db, pid, request)
+        self.limits.reclaimed += len(expired)
         return len(expired)
 
     def recover_expired(self):
@@ -189,11 +222,63 @@ class BrowserBridge:
                 settings["monitoring"] == "1",
             )
 
-    def job(self, client="local", slot=0):
+    def set_verification(self, market, opened):
+        with self.lock:
+            if opened:
+                self.verifying[market] = time.monotonic() + 15 * 60
+            else:
+                self.verifying.pop(market, None)
+
+    def idle_seconds(self):
+        with self.lock:
+            if self.limits.idle_since is None:
+                return 0
+            return int(time.monotonic() - self.limits.idle_since)
+
+    def observe(self, resources):
+        status = self.status(details=False)
+        with self.lock:
+            cutoff = time.time() - 15
+            previous = self.limits.stalled
+            self.limits.update(
+                resources,
+                now=time.monotonic(),
+                eligible=status["eligible"],
+                active=status["active"],
+                recent=[r for r in self.recent if r[0] >= cutoff],
+            )
+            return self.limits.stalled and not previous
+
+    def reclaim_worker(self, client, previous):
+        """Only the previous incarnation of this same extension lost its tabs."""
+        if not all(
+            isinstance(k, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", k)
+            for k in (client, previous)
+        ):
+            raise ValueError("Неверный идентификатор расширения")
+        with self.lock, self.store.session(immediate=True) as db:
+            lost = db.execute(
+                "SELECT product_id,payload FROM check_jobs WHERE client=?", (client,)
+            ).fetchall()
+            count = 0
+            for row in lost:
+                if json.loads(row["payload"]).get("worker") == previous:
+                    # A manual request stays queued. The next job gets a fresh lease.
+                    self.release(db, row["product_id"])
+                    count += 1
+            self.limits.reclaimed += count
+            return count
+
+    def job(self, client="local", slot=0, worker=None):
         if not isinstance(client, str) or not re.fullmatch(
             r"[a-zA-Z0-9_-]{1,80}", client
         ):
             raise ValueError("Неверный клиент")
+        if worker is not None and (
+            not isinstance(worker, str)
+            or not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", worker)
+        ):
+            raise ValueError("Неверный идентификатор расширения")
         if type(slot) is not int or not 0 <= slot < 32:
             raise ValueError("Неверный слот")
         with self.lock, self.store.session(immediate=True) as db:
@@ -203,6 +288,7 @@ class BrowserBridge:
                     "interval": "600",
                     "monitoring": "0",
                     "parallelism": "4",
+                    "auto_parallelism": "0",
                     "check_timeout": "20",
                     "cooldown_ozon": "0",
                     "cooldown_wb": "0",
@@ -214,7 +300,7 @@ class BrowserBridge:
             timeout = max(1, min(120, int(settings["check_timeout"])))
             monitoring = settings["monitoring"] == "1"
             self._expire_jobs(db, now, interval, monitoring)
-            capacity = max(1, min(32, int(settings["parallelism"])))
+            capacity = self.limits.capacity(settings)
             cooldowns = {m: int(settings[f"cooldown_{m}"]) for m in ("wb", "ozon")}
             by_market = self.active_by_market(db, now)
             if (
@@ -251,6 +337,8 @@ class BrowserBridge:
             job = {
                 k: p[k] for k in ("id", "market", "article", "variant", "url", "seller")
             }
+            if worker is not None:
+                job["worker"] = worker
             job.update(
                 lease=secrets.token_urlsafe(24),
                 expires=now + timeout + 15,
@@ -270,6 +358,7 @@ class BrowserBridge:
                     json.dumps(job),
                 ),
             )
+            self.limits.progress()
             self.last_market = p["market"]
             return job
 
@@ -524,9 +613,15 @@ class BrowserBridge:
                                 "job": bridge.job(
                                     payload.get("client"),
                                     payload.get("slot"),
+                                    payload.get("worker"),
                                 )
                             },
                         )
+                    elif self.path == "/v1/recover":
+                        count = bridge.reclaim_worker(
+                            payload.get("client"), payload.get("previous")
+                        )
+                        self.reply(200, {"ok": True, "recovered": count})
                     elif self.path == "/v1/result":
                         bridge.result(payload)
                         self.reply(200, {"ok": True})
