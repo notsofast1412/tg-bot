@@ -234,6 +234,9 @@ class PerformanceTests(unittest.TestCase):
             (3, 2, 7),
         )
         self.assertEqual((stats["unchecked"], stats["oldest_success_age"]), (1, 7))
+        self.assertEqual(stats["by_market"]["ozon"]["p95_seconds"], 10)
+        self.assertEqual(stats["by_market"]["ozon"]["per_minute"], 12)
+        self.assertIsNone(stats["by_market"]["wb"]["p95_seconds"])
         with patch("paintwatch.bridge.time.time", return_value=1311):
             stats = bridge.status()["performance"]
         self.assertEqual(stats["completed"], 0)

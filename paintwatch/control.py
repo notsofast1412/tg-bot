@@ -186,11 +186,21 @@ class TelegramControl:
             speed = (
                 f"\nЗа {performance['window_seconds']} с: успешно {performance['successful']} из {performance['completed']} проверок"
                 f"\nСредняя проверка: {average if average is not None else '—'} с · темп: {performance['per_minute']} товаров/мин"
-                f"\nРасчёт обхода без пауз: {cycle if cycle is not None else '—'} с"
+                f"\nОбход при текущем темпе без закончившихся товаров ≈ {cycle if cycle is not None else '—'} с"
                 f"\nЕщё не проверено: {performance['unchecked']} · возраст старейшего результата: {performance['oldest_success_age'] if performance['oldest_success_age'] is not None else '—'} с"
                 if performance
                 else ""
             )
+            for key, title in (("wb", "WB"), ("ozon", "Ozon")):
+                stats = performance.get("by_market", {}).get(key)
+                if stats:
+                    average = stats["average_seconds"]
+                    p95 = stats["p95_seconds"]
+                    speed += (
+                        f"\n{title} · цен {stats['prices']} · закончились {stats['sold_out']} · сбоев {stats['failed']}"
+                        f" · {stats['per_minute']}/мин · среднее {average if average is not None else '—'} с"
+                        f" · P95 {p95 if p95 is not None else '—'} с"
+                    )
             markets = status.get("active_by_market", {})
             distribution = (
                 f" · WB {markets['wb']}, Ozon {markets['ozon']}" if markets else ""
@@ -203,7 +213,7 @@ class TelegramControl:
                 f"Мониторинг: {'включён' if self.store.setting('monitoring', '0') == '1' else 'остановлен'}\n"
                 f"Товаров: {len(products)}, включено: {sum(p['enabled'] for p in products)}\n"
                 f"Проверяется: {status['active']}{distribution}, ожидают: {status['due']}\n{pause_line}"
-                f"Готовы к выдаче сейчас: {status.get('ready', 0)}\n"
+                f"Готовы к проверке: {status.get('eligible', status.get('ready', 0))}\n"
                 f"Разовый обход: осталось {status.get('manual', 0)}\n"
                 f"Интервал: {self.store.interval()} с (0 = непрерывно)\n"
                 f"Параллельно: {self.store.parallelism()}, лимит: {self.store.check_timeout()} с\n"

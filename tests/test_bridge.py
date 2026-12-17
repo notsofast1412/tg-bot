@@ -313,6 +313,89 @@ class BridgeTests(unittest.TestCase):
             self.assertIsNotNone(self.bridge.job())
         self.assertEqual(len(self.store.queue()), 200)
 
+    def test_recover_without_browser_and_keep_other_market_running(self):
+        self.store.configure({"parallelism": 1})
+        job = self.bridge.job()
+        self.store.add([parse_ref("976676068", "wb")], "", "#arton")
+        self.assertEqual(self.bridge.status()["eligible"], 1)
+        with patch("time.time", return_value=job["expires"] + 1):
+            self.assertEqual(self.bridge.recover_expired(), 1)
+            self.assertEqual(self.bridge.recover_expired(), 0)
+            product = self.store.product(job["id"])
+            self.assertEqual(product["failures"], 1)
+            self.assertEqual(product["next_check"] - product["last_attempt"], 10)
+            self.assertEqual(self.bridge.job()["market"], "wb")
+            self.assertEqual(
+                self.bridge.status()["performance"]["by_market"]["ozon"]["failed"], 1
+            )
+            with self.assertRaises(ValueError):
+                self.bridge.result(self.visible(job))
+
+    def test_stop_releases_slots_without_losing_the_last_result(self):
+        self.bridge.result(self.visible(self.bridge.job()))
+        self.store.request_scan()
+        before = self.store.products()[0]
+        job = self.bridge.job()
+        self.assertEqual(self.store.product(job["id"])["status"], "Проверяется")
+        self.store.stop_monitoring()
+        self.assertEqual(self.bridge.status()["active"], 0)
+        self.assertEqual(self.store.products()[0], before)
+        self.store.configure({"monitoring": 1})
+        self.store.request_scan()
+        new = self.bridge.job()
+        with self.assertRaises(ValueError):
+            self.bridge.result(self.visible(job))
+        self.store.enable(new["id"], False)
+        self.assertEqual(self.bridge.status()["active"], 0)
+        self.assertEqual(self.store.product(job["id"])["status"], "Проверено")
+
+    def test_missing_wb_wallet_is_not_stock_evidence_even_from_legacy_builds(self):
+        self.store.add([parse_ref("969829335", "wb")], "Краска", "#arton")
+        pid = self.store.products()[0]["id"]
+
+        def check(**payload):
+            self.store.request_single_check(pid)
+            job = self.bridge.job()
+            self.assertEqual(job["id"], pid)
+            self.bridge.result({**job, **payload})
+            return self.store.product(pid)
+
+        price = dict(
+            kind="visible", name="Краска", currency="RUB", price=90000, seller="23"
+        )
+        check(**price)
+        for kind, delay in [
+            ("sold_out", 300),
+            ("unconfirmed", 900),
+            ("unconfirmed", 900),
+        ]:
+            check(
+                kind=kind,
+                evidence="wb_wallet_price_missing",
+                availability="out_of_stock" if kind == "sold_out" else None,
+            )
+            self.store.request_check()
+            p = self.store.product(pid)
+            self.assertEqual(p["status"], "Цена неизвестна")
+            self.assertEqual(p["next_check"] - p["last_attempt"], delay)
+            self.assertEqual(p["price"], 90000)
+            self.assertFalse(self.store.queue())
+        self.assertEqual(check(**price)["failures"], 0)
+        p = check(kind="unconfirmed", evidence="wb_wallet_price_missing")
+        self.assertEqual(p["next_check"] - p["last_attempt"], 300)
+        p = check(
+            kind="sold_out",
+            evidence="wb_sold_out_purchase_panel",
+            availability="out_of_stock",
+        )
+        self.assertEqual(p["next_check"] - p["last_attempt"], 43200)
+        stats = self.bridge.status()["performance"]["by_market"]
+        self.assertEqual(
+            (stats["wb"]["prices"], stats["wb"]["sold_out"], stats["wb"]["failed"]),
+            (2, 1, 4),
+        )
+        self.assertEqual(stats["ozon"]["completed"], 0)
+
     def test_expiry_restart_pause_and_deleted_product(self):
         self.store.configure({"interval": 0, "check_timeout": 1})
         job = self.bridge.job()

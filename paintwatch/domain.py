@@ -5,6 +5,9 @@ import re
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 
+WB_WALLET_MISSING = "Цена с WB Кошельком не подтверждена"
+
+
 class PriceError(Exception):
     def __init__(self, message, *, code="unavailable", retry_after=0):
         super().__init__(message)

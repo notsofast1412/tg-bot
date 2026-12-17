@@ -10,8 +10,13 @@ import threading
 import time
 from urllib.parse import urlsplit
 
-from .domain import PriceError, Snapshot, parse_ref
+from .domain import WB_WALLET_MISSING, PriceError, Snapshot, parse_ref
 from .parsers import parse_ozon
+
+
+class _LoopbackServer(ThreadingHTTPServer):
+    # Up to 32 slots can request work together, while other tabs post results.
+    request_queue_size = 64
 
 
 class BrowserBridge:
@@ -33,11 +38,31 @@ class BrowserBridge:
                 self.store.configure({"extension_seen": int(time.time())})
                 self.last_seen = now
 
-    def timing(self, job, successful):
+    def timing(self, job, successful, sold_out=False):
         now = time.time()
         created = job.get("created_at")
         duration = max(0, now - created) if type(created) in (int, float) else None
-        self.recent.append((now, successful, duration))
+        self.recent.append((now, successful, duration, job["market"], sold_out))
+
+    @staticmethod
+    def summarize(samples, window):
+        durations = sorted(s[2] for s in samples if s[2] is not None)
+        successful = sum(s[1] for s in samples)
+        sold_out = sum(s[4] for s in samples)
+        return {
+            "completed": len(samples),
+            "successful": successful,
+            "prices": successful - sold_out,
+            "sold_out": sold_out,
+            "failed": len(samples) - successful,
+            "per_minute": round(successful * 60 / window, 1),
+            "average_seconds": round(sum(durations) / len(durations), 2)
+            if durations
+            else None,
+            "p95_seconds": round(durations[(95 * len(durations) - 1) // 100], 2)
+            if durations
+            else None,
+        }
 
     @staticmethod
     def active_by_market(db, now):
@@ -51,7 +76,7 @@ class BrowserBridge:
         )
         return counts
 
-    def status(self):
+    def status(self, *, details=True):
         now = int(time.time())
         with self.store.db() as db:
             settings = self.store.settings(
@@ -68,10 +93,6 @@ class BrowserBridge:
             by_market = self.active_by_market(db, now)
             active = sum(by_market.values())
             manual = db.execute("SELECT COUNT(*) FROM manual_checks").fetchone()[0]
-            due = db.execute(
-                "SELECT COUNT(*) FROM products WHERE enabled=1 AND next_check<=? AND id NOT IN (SELECT product_id FROM check_jobs)",
-                (now,),
-            ).fetchone()[0]
             ready = db.execute(
                 "SELECT COUNT(*) FROM products WHERE enabled=1 AND ((? AND next_check<=?) OR id IN (SELECT product_id FROM manual_checks)) AND id NOT IN (SELECT product_id FROM check_jobs WHERE expires>?) AND ((market='ozon' AND ?<=?) OR (market='wb' AND ?<=?))",
                 (
@@ -84,47 +105,89 @@ class BrowserBridge:
                     now,
                 ),
             ).fetchone()[0]
+            status = {
+                "ok": True,
+                "protocol": 2,
+                "wb_price_kind": "wb_wallet",
+                "availability_status": True,
+                "monitoring": monitoring or manual > 0,
+                "manual": manual,
+                "parallelism": capacity,
+                "active": active,
+                "active_by_market": by_market,
+                "paused_markets": [
+                    m for m in by_market if int(settings[f"cooldown_{m}"]) > now
+                ],
+                "ready": ready if active < capacity else 0,
+                "eligible": ready,
+            }
+            if not details:
+                # Polling for open slots needs no history scan or percentile sort.
+                return status
+            status["due"] = db.execute(
+                "SELECT COUNT(*) FROM products WHERE enabled=1 AND next_check<=? AND id NOT IN (SELECT product_id FROM check_jobs)",
+                (now,),
+            ).fetchone()[0]
             coverage = db.execute(
-                "SELECT COUNT(*) enabled,COALESCE(SUM(last_success IS NULL),0) unchecked,MIN(last_success) oldest FROM products WHERE enabled=1"
+                "SELECT COUNT(CASE WHEN status<>'Товар закончился' THEN 1 END) regular,COALESCE(SUM(last_success IS NULL),0) unchecked,MIN(last_success) oldest FROM products WHERE enabled=1"
             ).fetchone()
         with self.lock:
             samples = [sample for sample in self.recent if sample[0] >= now - 300]
-        durations = [sample[2] for sample in samples if sample[2] is not None]
         window = max(1, min(300, now - int(self.started)))
-        successful = sum(sample[1] for sample in samples)
-        average = sum(durations) / len(durations) if durations else None
-        return {
-            "ok": True,
-            "protocol": 2,
-            "wb_price_kind": "wb_wallet",
-            "availability_status": True,
-            "monitoring": monitoring or manual > 0,
-            "manual": manual,
-            "parallelism": capacity,
-            "active": active,
-            "active_by_market": by_market,
-            "paused_markets": [
-                m for m in by_market if int(settings[f"cooldown_{m}"]) > now
-            ],
-            "due": due,
-            "ready": ready if active < capacity else 0,
-            "performance": {
-                "window_seconds": window,
-                "completed": len(samples),
-                "successful": successful,
-                "per_minute": round(successful * 60 / window, 1),
-                "average_seconds": round(average, 2) if average is not None else None,
-                "estimated_cycle_seconds": round(
-                    coverage["enabled"] * average / capacity
-                )
-                if average is not None
-                else None,
-                "unchecked": coverage["unchecked"],
-                "oldest_success_age": max(0, now - coverage["oldest"])
-                if coverage["oldest"] is not None
-                else None,
+        total = self.summarize(samples, window)
+        successful = total["successful"]
+        status["performance"] = {
+            "window_seconds": window,
+            **total,
+            "by_market": {
+                market: self.summarize([s for s in samples if s[3] == market], window)
+                for market in by_market
             },
+            "estimated_cycle_seconds": round(coverage["regular"] * window / successful)
+            if successful
+            else None,
+            "unchecked": coverage["unchecked"],
+            "oldest_success_age": max(0, now - coverage["oldest"])
+            if coverage["oldest"] is not None
+            else None,
         }
+        return status
+
+    def _expire_jobs(self, db, now, interval, monitoring):
+        expired = db.execute(
+            "SELECT j.product_id,j.payload,p.enabled,p.failures FROM check_jobs j "
+            "JOIN products p ON p.id=j.product_id WHERE j.expires<=?",
+            (now,),
+        ).fetchall()
+        for old in expired:
+            pid = old["product_id"]
+            request = self.store.manual_request(pid, connection=db)
+            if old["enabled"] and (request or monitoring):
+                # A disconnected browser can lose an entire batch. Retry once soon,
+                # then use the regular backoff. Never bypass a marketplace pause.
+                self.store.failure(
+                    pid,
+                    PriceError("Расширение не завершило проверку карточки"),
+                    10 if monitoring and not old["failures"] else interval,
+                    now=now,
+                    connection=db,
+                )
+                self.timing(json.loads(old["payload"]), False)
+            self.release(db, pid, request)
+        return len(expired)
+
+    def recover_expired(self):
+        """Release abandoned leases even when Chrome no longer polls /next."""
+        with self.lock, self.store.session(immediate=True) as db:
+            settings = self.store.settings(
+                {"interval": "600", "monitoring": "0"}, connection=db
+            )
+            return self._expire_jobs(
+                db,
+                int(time.time()),
+                max(0, int(settings["interval"])),
+                settings["monitoring"] == "1",
+            )
 
     def job(self, client="local", slot=0):
         if not isinstance(client, str) or not re.fullmatch(
@@ -149,20 +212,8 @@ class BrowserBridge:
             )
             interval = max(0, int(settings["interval"]))
             timeout = max(1, min(120, int(settings["check_timeout"])))
-            expired = db.execute(
-                "SELECT product_id,payload FROM check_jobs WHERE expires<=?", (now,)
-            ).fetchall()
-            for old in expired:
-                request = self.store.manual_request(old["product_id"], connection=db)
-                self.store.failure(
-                    old["product_id"],
-                    PriceError("Расширение не завершило проверку карточки"),
-                    interval,
-                    connection=db,
-                )
-                self.release(db, old["product_id"], request)
-                self.timing(json.loads(old["payload"]), False)
             monitoring = settings["monitoring"] == "1"
+            self._expire_jobs(db, now, interval, monitoring)
             capacity = max(1, min(32, int(settings["parallelism"])))
             cooldowns = {m: int(settings[f"cooldown_{m}"]) for m in ("wb", "ozon")}
             by_market = self.active_by_market(db, now)
@@ -219,14 +270,6 @@ class BrowserBridge:
                     json.dumps(job),
                 ),
             )
-            db.execute(
-                "UPDATE products SET last_attempt=?,status=? WHERE id=?",
-                (
-                    now,
-                    "Проверяется",
-                    p["id"],
-                ),
-            )
             self.last_market = p["market"]
             return job
 
@@ -237,6 +280,15 @@ class BrowserBridge:
                 (payload.get("id"),),
             ).fetchone()
             job = json.loads(row[0]) if row else None
+            if (
+                not job
+                and self.store.settings({"monitoring": "0"}, connection=db)[
+                    "monitoring"
+                ]
+                != "1"
+            ):
+                # A stopped scan may still receive replies from closing tabs.
+                return
             if (
                 not job
                 or payload.get("id") != job["id"]
@@ -257,7 +309,7 @@ class BrowserBridge:
             ):
                 self.release(db, job["id"], request)
                 return
-            successful = False
+            successful = sold_out = False
             try:
                 ref = parse_ref(payload.get("url", ""))
                 if (ref.market, ref.article, ref.variant) != (
@@ -281,15 +333,21 @@ class BrowserBridge:
                     raise PriceError(
                         "Цены похожих товаров на странице поиска не принимаются"
                     )
-                if payload.get("kind") == "sold_out":
+                if (
+                    ref.market == "wb"
+                    and payload.get("kind") in ("unconfirmed", "sold_out")
+                    and payload.get("evidence") == "wb_wallet_price_missing"
+                    and payload.get("price") is None
+                ):
+                    # 0.4.27 sent this as sold_out too. Missing price alone does
+                    # not establish stock, even with the previous extension.
+                    snapshot = Snapshot(ref, p["name"], None, issue=WB_WALLET_MISSING)
+                elif payload.get("kind") == "sold_out":
                     evidence = ("product_sold_out_heading",)
                     if search_redirect:
                         evidence = ("ozon_sold_out_search",)
                     elif ref.market == "wb":
-                        evidence += (
-                            "wb_sold_out_purchase_panel",
-                            "wb_wallet_price_missing",
-                        )
+                        evidence += ("wb_sold_out_purchase_panel",)
                     if (
                         payload.get("availability") != "out_of_stock"
                         or payload.get("evidence") not in evidence
@@ -340,7 +398,8 @@ class BrowserBridge:
                 else:
                     raise PriceError("Расширение не подтвердило источник цены")
                 self.store.record(p["id"], snapshot, interval, connection=db)
-                successful = snapshot.price is not None or snapshot.available is False
+                sold_out = snapshot.available is False
+                successful = snapshot.price is not None or sold_out
             except PriceError as error:
                 self.store.failure(p["id"], error, interval, connection=db)
                 if error.code in ("access", "rate_limit"):
@@ -358,7 +417,7 @@ class BrowserBridge:
                     connection=db,
                 )
             self.release(db, job["id"], request)
-            self.timing(job, successful)
+            self.timing(job, successful, sold_out)
 
     @staticmethod
     def release(db, pid, request=None):
@@ -433,7 +492,7 @@ class BrowserBridge:
                     )
                 elif self.path == "/v1/status":
                     bridge.touch()
-                    self.reply(200, bridge.status())
+                    self.reply(200, bridge.status(details=False))
                 else:
                     self.reply(404, {"error": "Not found"})
 
@@ -479,7 +538,7 @@ class BrowserBridge:
                     self.reply(409, {"error": "Задание или данные не приняты"})
 
         try:
-            self.server = ThreadingHTTPServer(("127.0.0.1", self.port), Handler)
+            self.server = _LoopbackServer(("127.0.0.1", self.port), Handler)
         except OSError:
             raise RuntimeError(
                 "Не удалось открыть локальное подключение расширения: порт 18765 занят"

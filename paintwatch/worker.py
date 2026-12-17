@@ -141,6 +141,7 @@ class Worker:
         try:
             if self.bridge:
                 self.bridge.start()
+            next_recovery = 0.0
             while not self.stop_requested.is_set():
                 try:
                     command, value, future = self.commands.get_nowait()
@@ -162,6 +163,13 @@ class Worker:
                                 f"Не удалось выполнить действие ({type(error).__name__})"
                             )
                         )
+                if self.bridge and time.monotonic() >= next_recovery:
+                    recovered = self.bridge.recover_expired()
+                    if recovered:
+                        self.events.put(
+                            ("status", f"Освобождено зависших проверок — {recovered}")
+                        )
+                    next_recovery = time.monotonic() + 5
                 self.check_chrome()
                 settings = self.store.settings(
                     {

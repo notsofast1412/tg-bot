@@ -6,7 +6,7 @@ import re
 import secrets
 import time
 
-from .domain import CURRENT_PRICE_STATUSES, TAGS, PriceError
+from .domain import CURRENT_PRICE_STATUSES, TAGS, WB_WALLET_MISSING, PriceError
 
 CARD_ALERT_THRESHOLDS = {"wb": (200, 50), "ozon": (200, 150)}
 CARD_ALERT_STEP = 100
@@ -188,6 +188,14 @@ class Store:
                     "WHERE status='Товар закончился' AND last_success IS NOT NULL",
                     (SOLD_OUT_INTERVAL,),
                 )
+            # Old builds persisted a temporary label. New checks only overlay it
+            # for the lifetime of their lease, leaving the last result intact.
+            db.execute(
+                "UPDATE products SET status=CASE WHEN issue<>'' THEN 'Ошибка' "
+                "WHEN last_success IS NOT NULL AND price IS NOT NULL THEN 'Проверено' "
+                "ELSE 'Ожидает проверки' END "
+                "WHERE status IN ('Проверяется','Проверяется в Chrome')"
+            )
             db.execute("PRAGMA user_version=4")
             db.executemany("INSERT OR IGNORE INTO tags VALUES(?,?)", TAGS)
             policy = db.execute(
@@ -317,12 +325,27 @@ class Store:
             )
             db.execute("DELETE FROM manual_checks")
 
+            db.execute("DELETE FROM check_jobs")
+
+    _product_query = (
+        "SELECT p.*, COALESCE(p.custom_threshold,t.threshold) threshold, j.product_id checking "
+        "FROM products p JOIN tags t ON t.name=p.tag "
+        "LEFT JOIN check_jobs j ON j.product_id=p.id AND j.expires>? "
+    )
+
+    @staticmethod
+    def _product_row(row):
+        product = dict(row)
+        if product.pop("checking") is not None and product["enabled"]:
+            product["status"] = "Проверяется"
+        return product
+
     def products(self):
         with self.db() as db:
             return [
-                dict(r)
-                for r in db.execute(
-                    "SELECT p.*,COALESCE(p.custom_threshold,t.threshold) threshold FROM products p JOIN tags t ON t.name=p.tag ORDER BY p.id DESC"
+                self._product_row(row)
+                for row in db.execute(
+                    self._product_query + "ORDER BY p.id DESC", (int(time.time()),)
                 )
             ]
 
@@ -404,10 +427,9 @@ class Store:
     def product(self, pid, *, connection=None):
         with self.session(connection) as db:
             row = db.execute(
-                "SELECT p.*,COALESCE(p.custom_threshold,t.threshold) threshold FROM products p JOIN tags t ON t.name=p.tag WHERE p.id=?",
-                (pid,),
+                self._product_query + "WHERE p.id=?", (int(time.time()), pid)
             ).fetchone()
-            return dict(row) if row else None
+            return self._product_row(row) if row else None
 
     def interval(self):
         return max(0, int(self.setting("interval", "600")))
@@ -481,6 +503,7 @@ class Store:
         with self.db() as db:
             db.execute("UPDATE products SET enabled=? WHERE id=?", (int(enabled), pid))
             if not enabled:
+                db.execute("DELETE FROM check_jobs WHERE product_id=?", (pid,))
                 db.execute("DELETE FROM manual_checks WHERE product_id=?", (pid,))
                 db.execute(
                     "UPDATE outbox SET state='cancelled',error='Товар на паузе' WHERE product_id=? AND state IN ('pending','blocked')",
@@ -497,13 +520,13 @@ class Store:
         with self.db() as db:
             if pid:
                 db.execute(
-                    "UPDATE products SET next_check=COALESCE(last_attempt,0)+? WHERE id=? AND status<>'Товар закончился'",
-                    (interval, pid),
+                    "UPDATE products SET next_check=COALESCE(last_attempt,0)+? WHERE id=? AND status<>'Товар закончился' AND issue<>?",
+                    (interval, pid, WB_WALLET_MISSING),
                 )
             else:
                 db.execute(
-                    "UPDATE products SET next_check=COALESCE(last_attempt,0)+? WHERE enabled=1 AND status<>'Товар закончился'",
-                    (interval,),
+                    "UPDATE products SET next_check=COALESCE(last_attempt,0)+? WHERE enabled=1 AND status<>'Товар закончился' AND issue<>?",
+                    (interval, WB_WALLET_MISSING),
                 )
 
     def cooldown(self, market, until, reason, *, connection=None):
@@ -603,7 +626,12 @@ class Store:
                     (pid, now),
                 )
                 return
-            if p["seller"] and snapshot.seller != p["seller"]:
+            wallet_missing = (
+                p["market"] == "wb"
+                and snapshot.price is None
+                and snapshot.issue == WB_WALLET_MISSING
+            )
+            if not wallet_missing and p["seller"] and snapshot.seller != p["seller"]:
                 raise PriceError(
                     "Продавец изменился или не подтверждён; проверьте карточку",
                     code="seller_changed",
@@ -617,9 +645,12 @@ class Store:
                 (pid, now, int(snapshot.price is not None), snapshot.issue),
             )
             if snapshot.price is None:
+                delay = max(5, interval)
+                if wallet_missing:
+                    delay = 900 if p["issue"] == WB_WALLET_MISSING else 300
                 db.execute(
                     "UPDATE products SET status='Цена неизвестна',issue=?,last_attempt=?,next_check=?,failures=failures+1 WHERE id=?",
-                    (snapshot.issue, now, now + max(5, interval), pid),
+                    (snapshot.issue, now, now + delay, pid),
                 )
                 return
             below = snapshot.price < p["threshold"]

@@ -8,7 +8,14 @@ from tkinter import filedialog, messagebox, ttk
 from . import __version__
 from .clipboard import ClipboardActions
 from .bridge import BrowserBridge
-from .domain import CURRENT_PRICE_STATUSES, display_time, money, parse_batch, rub
+from .domain import (
+    CURRENT_PRICE_STATUSES,
+    WB_WALLET_MISSING,
+    display_time,
+    money,
+    parse_batch,
+    rub,
+)
 from .platform import SecretStore, autostart, extension_directory
 from .table import Table
 from .theme import apply_theme
@@ -103,6 +110,7 @@ class Window:
         self.notebook = ttk.Notebook(outer)
         self.notebook.pack(fill="both", expand=True)
         self.products_tab = ttk.Frame(self.notebook, padding=12)
+        self.stats_tab = ttk.Frame(self.notebook, padding=16)
         self.tags_tab = ttk.Frame(self.notebook, padding=12)
         self.settings_page = ttk.Frame(self.notebook)
         canvas = tk.Canvas(
@@ -130,6 +138,7 @@ class Window:
         self.log_tab = ttk.Frame(self.notebook, padding=12)
         for tab, title in (
             (self.products_tab, "Товары"),
+            (self.stats_tab, "Статистика"),
             (self.tags_tab, "Теги и пороги"),
             (self.settings_page, "Настройки"),
             (self.queue_tab, "Уведомления"),
@@ -137,6 +146,7 @@ class Window:
         ):
             self.notebook.add(tab, text=title)
         self._products()
+        self._statistics()
         self._tags()
         self._settings()
         self._queue()
@@ -159,6 +169,95 @@ class Window:
         )
         self.root.protocol("WM_DELETE_WINDOW", self.hide)
         self.refresh()
+
+    def _statistics(self):
+        heading = ttk.Frame(self.stats_tab)
+        heading.pack(fill="x", pady=(4, 14))
+        ttk.Label(
+            heading, text="Проверки в Chrome", font=("Segoe UI", -19, "bold")
+        ).pack(side="left")
+        self.stats_window = ttk.Label(heading, style="Muted.TLabel")
+        self.stats_window.pack(side="right")
+        self.stats_labels = {}
+        for market, title, color in (
+            ("wb", "Wildberries", "#812eb6"),
+            ("ozon", "Ozon", "#1e5bd7"),
+        ):
+            panel = ttk.Frame(self.stats_tab, style="Panel.TFrame", padding=(18, 14))
+            panel.pack(fill="x", pady=(0, 12))
+            ttk.Label(panel, text=title, foreground=color, style="Number.TLabel").grid(
+                row=0, column=0, columnspan=3, sticky="w"
+            )
+            fields = self.stats_labels[market] = {}
+            fields["state"] = ttk.Label(panel, style="Metric.TLabel")
+            fields["state"].grid(row=0, column=3, columnspan=4, sticky="e")
+            ttk.Separator(panel).grid(
+                row=1, column=0, columnspan=7, sticky="ew", pady=12
+            )
+            for i, (key, label) in enumerate(
+                (
+                    ("completed", "Всего"),
+                    ("prices", "С ценой"),
+                    ("sold_out", "Закончились"),
+                    ("failed", "Сбои"),
+                    ("per_minute", "Успешно / мин"),
+                    ("average_seconds", "Среднее, с"),
+                    ("p95_seconds", "95-й перц., с"),
+                )
+            ):
+                panel.columnconfigure(i, weight=1, uniform="stat")
+                ttk.Label(panel, text=label, style="Metric.TLabel").grid(
+                    row=2, column=i, sticky="w"
+                )
+                fields[key] = ttk.Label(panel, style="Number.TLabel")
+                fields[key].grid(row=3, column=i, sticky="w", pady=(3, 0))
+        self.stats_queue = ttk.Label(self.stats_tab, font=("Segoe UI", -14, "bold"))
+        self.stats_queue.pack(anchor="w", pady=(6, 10))
+        ttk.Label(
+            self.stats_tab,
+            style="Muted.TLabel",
+            justify="left",
+            wraplength=935,
+            text="Темп учитывает подтверждённые цены и отсутствие товара. Время отсчитывается от выдачи задания до результата.\nПоследний столбец показывает, за сколько секунд завершились 95% проверок. Сбои включают неподтверждённые цены.",
+        ).pack(anchor="w")
+
+    def _refresh_statistics(self, load):
+        stats = load["performance"]
+        self.stats_window.configure(
+            text=f"Последние {stats['window_seconds']} с   ·   Обновлено в {time.strftime('%H:%M:%S')}"
+        )
+        self.stats_queue.configure(
+            text=f"В работе {load['active']} из {load['parallelism']}   ·   Готовы к проверке {load['eligible']}   ·   Без успешной проверки {stats['unchecked']}"
+        )
+        for market, fields in self.stats_labels.items():
+            summary = stats["by_market"][market]
+            paused = market in load["paused_markets"]
+            state = (
+                "Пауза площадки"
+                if paused
+                else "Ожидание"
+                if not load["monitoring"]
+                else "В очереди мониторинга"
+            )
+            fields["state"].configure(
+                text=f"{state}   ·   В работе {load['active_by_market'][market]}",
+                foreground="#b13439" if paused else "#50647d",
+            )
+            for key, label in fields.items():
+                if key == "state":
+                    continue
+                value = summary[key]
+                color = (
+                    "#b13439"
+                    if key == "failed" and value
+                    else "#087a67"
+                    if key == "per_minute"
+                    else "#14253d"
+                )
+                label.configure(
+                    text="—" if value is None else str(value).replace(".", ","),
+                    foreground=color,
+                )
 
     def _products(self):
         summary = ttk.Frame(self.products_tab, style="Panel.TFrame", padding=(0, 8))
@@ -586,7 +685,7 @@ class Window:
                         p["id"],
                         "Ozon" if p["market"] == "ozon" else "WB",
                         p["name"],
-                        rub(p["price"]),
+                        "—" if p["issue"] == WB_WALLET_MISSING else rub(p["price"]),
                         rub(p["threshold"]),
                         p["tag"],
                         p["status"],
@@ -656,12 +755,13 @@ class Window:
         active = self.store.setting("monitoring", "0") == "1"
         connected = time.time() - self.store.monitor_last_seen() < 120
         load = self.bridge.status()
+        self._refresh_statistics(load)
         if self.notebook.select() != str(self.settings_page):
             self.interval.set(str(self.store.interval()))
             self.parallelism.set(str(self.store.parallelism()))
             self.check_timeout.set(str(self.store.check_timeout()))
         self.extension_status.set(
-            f"Google Chrome · подключено · активных: {load['active']} · готовы к проверке: {load['ready']}"
+            f"Google Chrome · подключено · активных: {load['active']} · готовы к проверке: {load['eligible']}"
             if connected
             else "Ожидаем расширение · Google Chrome"
         )
@@ -689,7 +789,7 @@ class Window:
         self.metrics["active"].configure(
             text=f"{load['active']} / {load['parallelism']}"
         )
-        self.metrics["ready"].configure(text=load["ready"])
+        self.metrics["ready"].configure(text=load["eligible"])
         self.metrics["speed"].configure(
             text=str(load["performance"]["per_minute"]).replace(".", ",")
         )
@@ -711,6 +811,8 @@ class Window:
             if not p["enabled"]:
                 self.check_button.configure(state="disabled")
             status = p["issue"] or p["status"]
+            if p["issue"] == WB_WALLET_MISSING and p["price"] is not None:
+                status += f" · Последняя цена {rub(p['price'])}"
             schedule = (
                 f"Следующая проверка {display_time(p['next_check'])}"
                 if p["enabled"]

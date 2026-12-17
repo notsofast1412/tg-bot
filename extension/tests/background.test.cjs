@@ -595,3 +595,46 @@ test('if Chrome cannot restore a keeper, retain ownership and retry the close', 
   assert.equal(e.session.check_tab_90, undefined);
   assert.deepEqual([...e.tabs.values()].map(t => t.url), [keeperUrl]);
 });
+
+test('a stuck Chrome window lookup cannot wedge the next scheduler pass', async () => {
+  const clock = new FakeClock(), e = environment({clock});
+  const windows = e.context.chrome.windows, normal = windows.getLastFocused;
+  windows.getLastFocused = () => new Promise(() => {});
+  const first = e.context.tick();
+  await clock.advance(3000);
+  await first;
+  assert.equal(e.created.length, 0);
+  windows.getLastFocused = normal;
+  await e.context.tick(); await e.settle();
+  assert.equal(e.calls.filter(c => c.url.endsWith('/result')).length, 1);
+});
+test('only the top frame of the expected tab wakes document verification', async () => {
+  const clock = new FakeClock(), e = environment({clock, stale: true});
+  const tabs = e.context.chrome.tabs, send = tabs.sendMessage;
+  let loaded = false;
+  tabs.sendMessage = (id, msg) => msg.type === 'paintwatch.ready' ?
+    Promise.resolve(loaded ? {documentId: 'ready', url: e.tabs.get(id).url} : null) : send(id, msg);
+  await e.context.tick(); await flush();
+  const id = e.changed[0][0];
+  loaded = true;
+  const signal = {type: 'paintwatch.document'};
+  e.message(signal, {frameId: 1, tab: {id}});
+  e.message(signal, {frameId: 0, tab: {id: id + 1}});
+  await flush();
+  assert.equal(e.calls.filter(c => c.url.endsWith('/result')).length, 0);
+  e.message(signal, {frameId: 0, tab: {id}});
+  await e.settle();
+  assert.equal(e.calls.find(c => c.url.endsWith('/result')).body.price, 35000);
+});
+test('three failed sweeps defer cleanup while monitoring continues with a keeper', async () => {
+  const clock = new FakeClock(), e = environment({clock, local: {cleanupRequested: true}});
+  e.tabs.set(1, {id: 1, url: 'https://example.org'});
+  const remove = e.context.chrome.tabs.remove;
+  e.context.chrome.tabs.remove = async id => { if (id !== 1) await remove(id); };
+  for (let i = 0; i < 3; i++) await e.context.tick();
+  assert.equal(e.local.cleanupRequested, false);
+  assert.equal(e.local.cleanupNextAt, clock.now + 1800000);
+  await e.context.tick(); await e.settle();
+  assert.equal(e.calls.filter(c => c.url.endsWith('/result')).length, 1);
+  assert.ok([...e.tabs.values()].some(t => t.url === keeperUrl));
+});

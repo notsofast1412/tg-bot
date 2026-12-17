@@ -90,7 +90,8 @@ test('WB waits for its wallet price and still never requests the ordinary-price 
 });
 test('WB does not substitute an API product price if no wallet price appears', async () => {
   const {result, requests} = await collect({market: 'wb'});
-  assert.equal(result.kind, 'sold_out');
+  assert.equal(result.kind, 'unconfirmed');
+  assert.equal(result.availability, undefined);
   assert.equal(result.evidence, 'wb_wallet_price_missing');
   assert.equal(result.price, undefined); assert.equal(requests, 0);
 });
@@ -136,20 +137,20 @@ function observedCollector() {
   callback({type: 'paintwatch.collect', job: {market: 'wb', article: '708052242', variant: '', timeout_ms: 1000, deadline: clock.now + 1000}}, {}, value => {result = value;});
   return {
     clock, reads: () => reads, result: () => result, disconnected: () => disconnected,
-    mutate: (available = false) => {
+    mutate: (available = false, records) => {
       if (available) price = {kind: 'visible', price: 27800, price_kind: 'wb_wallet', name: 'Краска', currency: 'RUB'};
-      if (!disconnected) observer();
+      if (!disconnected) observer(records);
     }
   };
 }
 test('a burst of a thousand mutations is coalesced without a thousand price scans', async () => {
   const e = observedCollector();
   for (let n = 0; n < 1000; n++) e.mutate();
-  assert.equal(e.reads(), 3);
+  assert.equal(e.reads(), 2);
   await e.clock.advance(49);
   e.mutate(true);
   await e.clock.advance(1);
-  assert.equal(e.result().price, 27800); assert.equal(e.reads(), 4);
+  assert.equal(e.result().price, 27800); assert.equal(e.reads(), 3);
   assert.equal(e.disconnected(), true); assert.equal(e.clock.timers.size, 0);
 });
 test('the first price mutation is still collected immediately', async () => {
@@ -164,4 +165,17 @@ test('a price arriving just before the deadline is flushed instead of being miss
   assert.equal(e.result().price, 27800); assert.equal(e.clock.timers.size, 0);
   const reads = e.reads(); await e.clock.advance(500);
   assert.equal(e.reads(), reads);
+});
+
+test('unrelated updates are cheap and cannot delay an incoming price', async () => {
+  const e = observedCollector();
+  for (let i = 0; i < 24; i++) {
+    e.mutate(false, [{type: 'characterData', target: {data: 'счётчик'}}]);
+    await e.clock.advance(35);
+  }
+  assert.equal(e.reads(), 4); // initial read, first change, name grace, delayed rescan
+  e.mutate(true, [{type: 'characterData', target: {data: '278 ₽'}}]);
+  await flush();
+  assert.equal(e.result().price, 27800);
+  assert.equal(e.clock.timers.size, 0);
 });

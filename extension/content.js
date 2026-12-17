@@ -47,16 +47,13 @@
         allowArticle = true;
         const value = read();
         if (value) return value;
-      }
-      if (current.market === 'wb') {
         const final = await watcher.promise;
         if (final) return final;
         const count = parser.wbPriceValues(document).size;
         if (count > 1) return error('На странице разные подтверждённые цены по WB Карте');
         if (count === 1) return error('Продавец или вариант товара WB не подтверждён');
         if (!document.body?.innerText.trim()) return error('Карточка WB не загрузилась');
-        // Monitoring policy for WB after the price observation window expires.
-        return {kind: 'sold_out', availability: 'out_of_stock', evidence: 'wb_wallet_price_missing'};
+        return {kind: 'unconfirmed', evidence: 'wb_wallet_price_missing'};
       }
       if (parser.ref(location.href).view === 'sold_out_search') {
         return (await watcher.promise) || error('Ozon перешёл в поиск, но отсутствие исходного товара не подтверждено');
@@ -75,11 +72,36 @@
       controller.abort();
     }
   }
+  // Classify changes without reading layout or scanning the entire document.
+  // A newly inserted wrapper may contain the whole purchase panel.
+  const purchase = [
+    '[data-widget*="Price" i]', '[data-widget*="Seller" i]', '[data-testid="buy-box"]',
+    '[class*="productLinePriceWallet"]', '[class*="mo-typography_color"]',
+    '[class*="soldOutProduct"]', '[class*="buyBlock" i]', '[class*="orderBlock" i]',
+    '.product-page__order', '.order-block', 'h1', 'a[href*="/seller/"]'
+  ].join(',');
+  const importantText = /₽|руб\.?|кошельк|с банками|нет в\s*наличии|товар закончился|проверка браузера|доступ ограничен|подтвердите/iu;
+  function relevant(records) {
+    if (!records?.length || records.length > 40) return true;
+    for (const change of records) {
+      const node = change.target;
+      if ((node.nodeType === 1 ? node : node.parentElement)?.closest(purchase)) return true;
+      if (change.type === 'characterData' && importantText.test(node.data)) return true;
+      if (change.type !== 'childList') continue;
+      if (change.addedNodes.length > 16) return true;
+      for (const child of change.addedNodes) {
+        if (child.nodeType === 3 && importantText.test(child.data)) return true;
+        if (child.nodeType === 1 && (child.matches(purchase) || child.querySelector(purchase) ||
+            (child.childElementCount === 0 && importantText.test(child.textContent)))) return true;
+      }
+    }
+    return false;
+  }
   function watch(read, ms) {
     let timer, observer, finish, checkTimer;
     const until = Date.now() + ms;
     const promise = new Promise(resolve => {
-      let done = false, observed = false;
+      let done = false, lastCheck = -Infinity, scheduledAt = Infinity;
       finish = value => {
         if (done) return;
         done = true;
@@ -90,17 +112,25 @@
       };
       const check = () => {
         clearTimeout(checkTimer);
-        checkTimer = undefined;
+        scheduledAt = Infinity;
+        lastCheck = Date.now();
         try { const value = read(); if (value) finish(value); }
         catch { finish(error('Не удалось распознать изменившийся блок цены')); }
       };
-      observer = new MutationObserver(() => {
-        if (!observed) { observed = true; check(); }
-        else if (checkTimer === undefined) checkTimer = setTimeout(check, Math.max(0, Math.min(50, until - Date.now())));
+      observer = new MutationObserver(records => {
+        if (done) return;
+        const now = Date.now();
+        const delay = relevant(records) ? 50 : 450;
+        const at = Math.min(until, Math.max(now, lastCheck + delay));
+        if (at <= now) return check();
+        if (at >= scheduledAt) return;
+        clearTimeout(checkTimer);
+        scheduledAt = at;
+        checkTimer = setTimeout(check, at - now);
       });
       observer.observe(document.documentElement, {childList: true, subtree: true, characterData: true, attributes: true});
+      // collect() has just read the same DOM synchronously.
       timer = setTimeout(() => { check(); finish(null); }, ms);
-      check();
     });
     return {promise, stop: () => finish(null)};
   }
@@ -146,4 +176,6 @@
     collect(message.job).then(result => reply({...result, url: location.href})).catch(() => reply({...error('Структура карточки изменилась'), url: location.href}));
     return true;
   });
+  // Only wake the matching tab's waiter. Identity is still checked by ready().
+  chrome.runtime.sendMessage?.({type: 'paintwatch.document'}).catch(() => {});
 })();

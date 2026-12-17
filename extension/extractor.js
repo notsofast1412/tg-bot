@@ -261,6 +261,16 @@
     return false;
   }
   function wbSoldOutPanel(doc, current) {
+    // Common in-stock path: avoid reading layout and visiting every action and
+    // recommendation if no possible stock label exists. Keep aria-only controls.
+    const stockWords = /наличии|закончился|отсутствует|[\u200B-\u200D\uFEFF]/iu;
+    if (typeof doc.body?.textContent === 'string' && !stockWords.test(doc.body.textContent)) {
+      let found = false;
+      for (const node of doc.querySelectorAll('[aria-label]')) {
+        if (stockWords.test(node.getAttribute('aria-label'))) { found = true; break; }
+      }
+      if (!found) return false;
+    }
     const actions = 'button, [role="button"], a';
     const unavailable = /^(?:нет в наличии|(?:этого )?товара (?:временно )?нет в наличии|(?:этот )?товар закончился|товар временно отсутствует)$/iu;
     const stockAction = /^(?:в избранное|в избранном|добавить в избранное|сообщить о поступлении|уведомить о поступлении)$/iu;

@@ -465,7 +465,7 @@ class BrowserSessionTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(bridge.status()["active"], 0)
 
-    async def test_wb_missing_wallet_at_deadline_records_quiet_sold_out(self):
+    async def test_wb_missing_wallet_at_deadline_requests_recheck(self):
         ref = parse_ref("969829335", "wb")
         await self.page.route(
             "**/*",
@@ -497,8 +497,9 @@ class BrowserSessionTests(unittest.IsolatedAsyncioTestCase):
         product = self.store.product(pid)
         self.assertEqual(
             (product["status"], product["price"], product["failures"]),
-            ("Товар закончился", None, 0),
+            ("Цена неизвестна", None, 2),
         )
+        self.assertEqual(product["next_check"] - product["last_attempt"], 300)
         self.assertFalse(self.store.queue())
 
     async def test_wb_sold_out_in_purchase_panel_without_adjacent_favorite(self):
@@ -507,6 +508,8 @@ class BrowserSessionTests(unittest.IsolatedAsyncioTestCase):
         for panel in (
             '<div><h2 class="mo-typography soldOutProduct--CtIDk">Нет в&nbsp;наличии</h2></div>',
             '<section data-testid="buy-box"><h2>Нет в наличии</h2></section>',
+            '<section data-testid="buy-box"><h2 aria-label="Нет в наличии">—</h2></section>',
+            '<section data-testid="buy-box"><h2>Нет в нали&#8203;чии</h2></section>',
             '<aside class="product-page__order"><button disabled>Нет в наличии</button></aside>',
             "<aside><header><h2>Нет в наличии</h2></header><hr><footer><button>В избранное</button></footer></aside>",
             '<div class="order-block"><h3>Товар временно отсутствует</h3><button>Сообщить о поступлении</button></div>',

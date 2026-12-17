@@ -7,9 +7,22 @@ const keeperRequests = new Map();
 let cleaning = false, cleanupEpoch = 0;
 let cleanedLegacy = false;
 let cleanedRules = false;
-let displayedStatus;
+let displayedStatus, progressTimer, nextProgressAt = 0;
 let pumping = false, wakeTimer;
-const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+const waitingDocuments = new Map();
+function waitForSignal(tab, ms) {
+  return new Promise(resolve => {
+    function wake() {
+      clearTimeout(timer);
+      waitingDocuments.delete(tab);
+      resolve();
+    }
+    const timer = setTimeout(wake, ms);
+    waitingDocuments.set(tab, wake);
+  });
+}
+const CHROME_TIMEOUT = 3000;
+let sweepFailures = 0;
 async function bounded(promise, ms) {
   let timer;
   try {
@@ -19,7 +32,7 @@ async function bounded(promise, ms) {
   } finally { clearTimeout(timer); }
 }
 async function api(path, body, timeout = 8000) {
-  const {key} = await chrome.storage.local.get('key');
+  const {key} = await bounded(chrome.storage.local.get('key'), CHROME_TIMEOUT);
   if (!key) throw new Error('Вставьте код подключения из PaintWatch');
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeout);
@@ -41,13 +54,25 @@ async function api(path, body, timeout = 8000) {
   } finally { clearTimeout(timer); }
 }
 async function showStatus(status) {
+  clearTimeout(progressTimer);
   if (displayedStatus === status) return;
-  await chrome.storage.local.set({status, updated: Date.now()});
+  await bounded(chrome.storage.local.set({status, updated: Date.now()}), CHROME_TIMEOUT);
   displayedStatus = status;
 }
+// A burst of tab openings should not force a disk write per tab.
+function showProgress(text) {
+  if (Date.now() < nextProgressAt) {
+    clearTimeout(progressTimer);
+    progressTimer = setTimeout(() => showProgress(text), nextProgressAt - Date.now());
+    return;
+  }
+  nextProgressAt = Date.now() + 500;
+  showStatus(text).catch(() => {});
+}
+function mediaRuleId(tabId) { return tabId % 2147483646 + 1; }
 async function blockMedia(tabId) {
   if (!chrome.declarativeNetRequest) throw new Error('Разрешите PaintWatch блокировать фото и видео в настройках расширения или отключите экономный режим');
-  const id = tabId % 2147483646 + 1;
+  const id = mediaRuleId(tabId);
   await chrome.declarativeNetRequest.updateSessionRules({removeRuleIds: [id], addRules: [{
     id, priority: 1, action: {type: 'block'},
     condition: {tabIds: [tabId], initiatorDomains: ['ozon.ru', 'wildberries.ru'], resourceTypes: ['image', 'media']}
@@ -86,7 +111,7 @@ async function waitForDocument(tab, job, deadline, previousDocument = '') {
         if (ref.market === job.market && ref.article === job.article && ref.variant === job.variant) return {tab, documentId: state.documentId};
       } catch { /* Still navigating, or a page not bound to this product. */ }
     }
-    await pause(100);
+    await waitForSignal(tab, Math.min(100, Math.max(0, deadline - Date.now())));
   }
   throw new Error('Карточка не стала доступна за отведённое время');
 }
@@ -110,18 +135,18 @@ function ensureKeeper(windowId) {
   if (keeperRequests.has(windowId)) return keeperRequests.get(windowId);
   const url = chrome.runtime.getURL('idle.html');
   const request = (async () => {
-    const tabs = await chrome.tabs.query({windowId});
+    const tabs = await bounded(chrome.tabs.query({windowId}), CHROME_TIMEOUT);
     const existing = tabs.find(tab => (tab.pendingUrl || tab.url) === url);
-    return existing || await chrome.tabs.create({windowId, url, active: false});
+    return existing || await bounded(chrome.tabs.create({windowId, url, active: false}), CHROME_TIMEOUT);
   })().finally(() => keeperRequests.delete(windowId));
   keeperRequests.set(windowId, request);
   return request;
 }
 async function closeOwned(owned, key, force = false) {
-  const rulesCleared = await clearMedia(owned);
+  const rulesCleared = await bounded(clearMedia(owned), CHROME_TIMEOUT).catch(() => false);
   let tab;
-  try { tab = await chrome.tabs.get(owned.id); }
-  catch { /* Already closed. */ }
+  try { tab = await bounded(chrome.tabs.get(owned.id).catch(() => null), CHROME_TIMEOUT); }
+  catch { return; } // Keep ownership for another pass if Chrome stopped responding.
   const url = tab?.pendingUrl || tab?.url;
   let same = Boolean(owned.stagingUrl && url === owned.stagingUrl);
   if (tab && !same) {
@@ -133,14 +158,14 @@ async function closeOwned(owned, key, force = false) {
   if (tab && (same || force || challengeRedirect(url, owned.url))) {
     try {
       const keeper = await ensureKeeper(tab.windowId);
-      if (keeper.id !== owned.id) await chrome.tabs.remove(owned.id);
+      if (keeper.id !== owned.id) await bounded(chrome.tabs.remove(owned.id), CHROME_TIMEOUT);
     }
     catch { return; } // Keep ownership so the next cleanup can retry.
   }
-  if (key && rulesCleared) await chrome.storage.session.remove(key);
+  if (key && rulesCleared) await bounded(chrome.storage.session.remove(key), CHROME_TIMEOUT);
 }
 async function cleanupTabs() {
-  const saved = await chrome.storage.session.get(null);
+  const saved = await bounded(chrome.storage.session.get(null), CHROME_TIMEOUT);
   const live = new Set([...liveTabs.values()].map(tab => tab.id));
   const orphans = Object.entries(saved).filter(([key, owned]) =>
     /^(?:check_tab_\d+|tab_(?:wb|ozon)_\d+)$/.test(key) && !live.has(owned.id));
@@ -148,7 +173,7 @@ async function cleanupTabs() {
   if (!cleanedLegacy) {
     for (const owned of Object.values(saved.ownedTabs || {})) if (!live.has(owned.id)) await closeOwned(owned);
     if (saved.owned && !saved[`check_tab_${saved.owned.id}`] && !live.has(saved.owned.id)) await closeOwned(saved.owned);
-    await chrome.storage.session.remove('ownedTabs');
+    await bounded(chrome.storage.session.remove('ownedTabs'), CHROME_TIMEOUT);
     cleanedLegacy = true;
   }
   if (!cleanedRules && chrome.declarativeNetRequest) {
@@ -165,25 +190,25 @@ async function cleanupBrowser(config) {
   if (cleaning) return true;
   if (!config.cleanupRequested) {
     if (config.autoCleanup === false) {
-      if (config.cleanupNextAt !== undefined) await chrome.storage.local.remove('cleanupNextAt');
+      if (config.cleanupNextAt !== undefined) await bounded(chrome.storage.local.remove('cleanupNextAt'), CHROME_TIMEOUT);
       return false;
     }
     if (config.cleanupIntervalMs !== CLEANUP_INTERVAL || !Number.isFinite(config.cleanupNextAt)) {
-      await chrome.storage.local.set({cleanupIntervalMs: CLEANUP_INTERVAL, cleanupNextAt: Date.now() + CLEANUP_INTERVAL});
+      await bounded(chrome.storage.local.set({cleanupIntervalMs: CLEANUP_INTERVAL, cleanupNextAt: Date.now() + CLEANUP_INTERVAL}), CHROME_TIMEOUT);
       return false;
     }
-    if (Date.now() < config.cleanupNextAt) return false;
+    if (Date.now() < config.cleanupNextAt) { sweepFailures = 0; return false; }
   }
   cleaning = true;
   try {
     await showStatus('Очистка вкладок: новые проверки приостановлены, ждём завершения текущих');
-    const latest = await chrome.storage.local.get(['autoCleanup', 'cleanupRequested']);
+    const latest = await bounded(chrome.storage.local.get(['autoCleanup', 'cleanupRequested']), CHROME_TIMEOUT);
     if (latest.autoCleanup === false && !latest.cleanupRequested) return true;
     // Persisted leases can outlive a restarted extension. Wait without taking new jobs.
     const status = await api('/v1/status');
     if (active.size || status.active > 0) return true;
     cleanupEpoch++;
-    const window = await chrome.windows.getLastFocused({windowTypes: ['normal']});
+    const window = await bounded(chrome.windows.getLastFocused({windowTypes: ['normal']}), CHROME_TIMEOUT);
     const keeper = await ensureKeeper(window.id);
     let tabs = await bounded(chrome.tabs.query({}), 1500);
     // Verify a surviving tab before touching the others; never close the last one.
@@ -201,20 +226,31 @@ async function cleanupBrowser(config) {
       const rules = await bounded(chrome.declarativeNetRequest.getSessionRules(), 1500);
       if (rules.length) await bounded(chrome.declarativeNetRequest.updateSessionRules({removeRuleIds: rules.map(rule => rule.id)}), 1500);
     }
-    const saved = await chrome.storage.session.get(null);
+    const saved = await bounded(chrome.storage.session.get(null), CHROME_TIMEOUT);
     const keys = Object.keys(saved).filter(key => /^(?:check_tab_\d+|tab_(?:wb|ozon)_\d+|ownedTabs|owned)$/.test(key));
-    if (keys.length) await chrome.storage.session.remove(keys);
-    await chrome.storage.local.set({cleanupIntervalMs: CLEANUP_INTERVAL, cleanupRequested: false, cleanupNextAt: Date.now() + CLEANUP_INTERVAL, lastCleanup: Date.now(), lastCleanupClosed: others.length, lastCleanupMessage: `Очистка завершена. Закрыто вкладок: ${others.length}`});
+    if (keys.length) await bounded(chrome.storage.session.remove(keys), CHROME_TIMEOUT);
+    await bounded(chrome.storage.local.set({cleanupIntervalMs: CLEANUP_INTERVAL, cleanupRequested: false, cleanupNextAt: Date.now() + CLEANUP_INTERVAL, lastCleanup: Date.now(), lastCleanupClosed: others.length, lastCleanupMessage: `Очистка завершена. Закрыто вкладок: ${others.length}`}), CHROME_TIMEOUT);
+    sweepFailures = 0;
     await showStatus(`Очистка завершена: закрыто вкладок ${others.length}. Проверки продолжатся автоматически, если мониторинг включён`);
     return true;
   } catch (error) {
+    if (++sweepFailures >= 3) {
+      // Never trap the scheduler in a permanent sweep loop on an unclosable tab.
+      // tick() will still require an anchor before it starts any new checks.
+      const note = 'Очистка перенесена на 30 минут. Не удалось закрыть все вкладки';
+      await bounded(chrome.storage.local.set({cleanupRequested: false, cleanupIntervalMs: CLEANUP_INTERVAL,
+        cleanupNextAt: Date.now() + CLEANUP_INTERVAL, lastCleanupMessage: note}), CHROME_TIMEOUT);
+      sweepFailures = 0;
+      await showStatus(note);
+      return true;
+    }
     await showStatus(`Очистка отложена: ${error.message || 'браузер не ответил'}. Новые проверки остаются на паузе`);
     return true;
   } finally { cleaning = false; }
 }
 async function openJob(job, slot, deadline, windowId) {
   const epoch = cleanupEpoch;
-  const {lightweight} = await chrome.storage.local.get('lightweight');
+  const {lightweight} = await bounded(chrome.storage.local.get('lightweight'), CHROME_TIMEOUT);
   if (Date.now() >= deadline || epoch !== cleanupEpoch) throw new Error('Время проверки истекло');
   const stagingUrl = lightweight === false ? null : chrome.runtime.getURL('idle.html') + '#check-' + crypto.randomUUID();
   const tab = await chrome.tabs.create({windowId, url: stagingUrl || job.url, active: false});
@@ -229,12 +265,12 @@ async function openJob(job, slot, deadline, windowId) {
     await closeOwned(owned, owned.key, epoch !== cleanupEpoch);
     throw new Error('Время проверки истекло');
   };
-  await chrome.storage.session.set({[owned.key]: owned, owned});
+  if (stagingUrl) owned.mediaRule = mediaRuleId(tab.id);
+  await bounded(chrome.storage.session.set({[owned.key]: owned, owned}), CHROME_TIMEOUT);
   await stillLive();
   if (stagingUrl) {
-    owned.mediaRule = await blockMedia(tab.id);
+    await blockMedia(tab.id);
     await stillLive();
-    await chrome.storage.session.set({[owned.key]: owned, owned});
     const current = await chrome.tabs.get(tab.id);
     if ((current.pendingUrl || current.url) !== stagingUrl) throw new Error('Проверочная вкладка была изменена');
     await stillLive();
@@ -250,13 +286,17 @@ async function runSlot(slot, client, windowId) {
     ({job} = await api('/v1/next', {protocol: 2, client, slot}));
     if (!job) return;
     const deadline = Date.now() + job.timeout_ms;
-    await showStatus(`Проверяется ${job.market}: ${job.article} · активных слотов: ${active.size}`);
+    showProgress(`Проверяется ${job.market}: ${job.article} · активных слотов: ${active.size}`);
     const {tab, documentId} = await bounded(openJob(job, slot, deadline, windowId), deadline - Date.now());
     const result = await bounded(collectTab(tab, documentId, job, deadline), deadline - Date.now());
     if (!result || typeof result !== 'object') throw new Error('Расширение не смогло прочитать страницу');
     await api('/v1/result', {...result, id: job.id, lease: job.lease});
-    await showStatus(result.error || (result.kind === 'sold_out' ? `${job.article}: товар закончился` : `Данные ${job.article} переданы. Результат смотрите в PaintWatch`));
-    job = null;
+    const article = job.article;
+    job = null; // A UI failure must never re-submit a completed lease.
+    if (result.error) await showStatus(result.error);
+    else if (result.kind === 'sold_out') await showStatus(article + ': товар закончился');
+    else if (result.kind === 'unconfirmed') await showStatus(article + ': цена с WB Кошельком не подтверждена');
+    else showProgress('Данные ' + article + ' переданы. Результат смотрите в PaintWatch');
     // Refill this slot immediately. A card never waits for the rest of its batch.
     return true;
   } catch (e) {
@@ -268,8 +308,8 @@ async function runSlot(slot, client, windowId) {
   } finally {
     const owned = liveTabs.get(slot);
     if (owned) {
-      await closeOwned(owned, owned.key);
-      liveTabs.delete(slot);
+      try { await closeOwned(owned, owned.key); }
+      finally { liveTabs.delete(slot); }
     }
   }
 }
@@ -281,11 +321,11 @@ async function tick() {
   if (pumping) return;
   pumping = true;
   try {
-    const config = await chrome.storage.local.get(['enabled', 'client', 'autoCleanup', 'cleanupIntervalMs', 'cleanupNextAt', 'cleanupRequested']);
+    const config = await bounded(chrome.storage.local.get(['enabled', 'client', 'autoCleanup', 'cleanupIntervalMs', 'cleanupNextAt', 'cleanupRequested']), CHROME_TIMEOUT);
     if (!config.enabled) return;
     const status = await api('/v1/status');
     const client = config.client || crypto.randomUUID();
-    if (!config.client) await chrome.storage.local.set({client});
+    if (!config.client) await bounded(chrome.storage.local.set({client}), CHROME_TIMEOUT);
     if (await cleanupBrowser(config)) return;
     await cleanupTabs();
     if (status.protocol !== 2 || status.wb_price_kind !== 'wb_wallet' || status.availability_status !== true) throw new Error('Обновите приложение PaintWatch до версии 0.4.5');
@@ -293,7 +333,7 @@ async function tick() {
     const capacity = Math.min(32, status.parallelism);
     let remaining = Math.min(status.ready ?? capacity, capacity - (status.active ?? 0), capacity - active.size);
     if (remaining <= 0) return;
-    const window = await chrome.windows.getLastFocused({windowTypes: ['normal']});
+    const window = await bounded(chrome.windows.getLastFocused({windowTypes: ['normal']}), CHROME_TIMEOUT);
     await ensureKeeper(window.id);
     for (let slot = 0; slot < capacity && remaining > 0; slot++) {
       if (active.has(slot)) continue;
@@ -302,13 +342,17 @@ async function tick() {
       active.set(slot, task);
       task.then(refill => { active.delete(slot); if (refill && !cleaning) schedule(0); }, () => { active.delete(slot); });
     }
-  } catch (e) { await showStatus(e.message || 'Нет связи с PaintWatch'); }
+  } catch (e) { await showStatus(e.message || 'Нет связи с PaintWatch').catch(() => {}); }
   finally { pumping = false; schedule(); }
 }
 chrome.alarms.onAlarm.addListener(alarm => { if (alarm.name === 'paintwatch') tick(); });
 chrome.runtime.onInstalled.addListener(() => { chrome.alarms.create('paintwatch', {periodInMinutes: 0.5}); tick(); });
 chrome.runtime.onStartup.addListener(() => { chrome.alarms.create('paintwatch', {periodInMinutes: 0.5}); tick(); });
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
+  if (message.type === 'paintwatch.document') {
+    if (sender.frameId === 0) waitingDocuments.get(sender.tab?.id)?.();
+    return;
+  }
   if (message.type === 'paintwatch.connect') {
     chrome.storage.local.set({key: message.key.trim(), enabled: true}).then(async () => {
       chrome.alarms.create('paintwatch', {periodInMinutes: 0.5});
@@ -322,7 +366,7 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
     chrome.storage.local.get('enabled').then(async config => {
       if (!config.enabled) { reply({error: 'Сначала подключите расширение к PaintWatch'}); return; }
       await api('/v1/status');
-      await chrome.storage.local.set({cleanupRequested: true, lastCleanupMessage: 'Очистка запрошена'});
+      await bounded(chrome.storage.local.set({cleanupRequested: true, lastCleanupMessage: 'Очистка запрошена'}), CHROME_TIMEOUT);
       reply({ok: true});
       tick();
     }).catch(error => reply({error: error.message || 'Не удалось запустить очистку вкладок'}));

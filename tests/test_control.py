@@ -229,6 +229,14 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
                 "UPDATE products SET issue='Нет цены', failures=1, status='Ошибка'"
             )
 
+    async def test_status_reports_price_and_stock_counts_separately(self):
+        self.bridge.timing({"market": "wb"}, True, sold_out=True)
+        self.bridge.timing({"market": "ozon"}, True)
+        self.bridge.timing({"market": "ozon"}, False)
+        text = self.control.execute("/status")
+        self.assertIn("WB · цен 0 · закончились 1 · сбоев 0", text)
+        self.assertIn("Ozon · цен 1 · закончились 0 · сбоев 1", text)
+
     async def test_status_button_breaks_down_current_problems(self):
         self.assertIn(
             "Проблем: 0 · WB: 0 · Ozon: 0 · Служебные: 0",
