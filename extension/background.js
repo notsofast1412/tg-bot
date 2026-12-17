@@ -328,14 +328,17 @@ async function openJob(job, slot, deadline, windowId) {
   return waitForDocument(tab.id, job, navigationDeadline);
 }
 async function runSlot(slot, client, windowId) {
+  const epoch = cleanupEpoch;
   let job;
   try {
     ({job} = await api('/v1/next', {protocol: 2, client, slot, worker: workerId}));
-    if (!job) return;
+    if (!job || epoch !== cleanupEpoch) return;
     const deadline = Date.now() + job.timeout_ms;
     showProgress(`Проверяется ${job.market}: ${job.article} · активных слотов: ${active.size}`);
     const {tab, documentId} = await bounded(openJob(job, slot, deadline, windowId), deadline - Date.now());
+    if (epoch !== cleanupEpoch) return;
     const result = await bounded(collectTab(tab, documentId, job, deadline), deadline - Date.now());
+    if (epoch !== cleanupEpoch) return;
     if (!result || typeof result !== 'object') throw new Error('Расширение не смогло прочитать страницу');
     await api('/v1/result', {...result, id: job.id, lease: job.lease});
     const article = job.article;
@@ -347,6 +350,7 @@ async function runSlot(slot, client, windowId) {
     // Refill this slot immediately. A card never waits for the rest of its batch.
     return true;
   } catch (e) {
+    if (epoch !== cleanupEpoch) return;
     if (job) {
       try { await api('/v1/result', {id: job.id, lease: job.lease, url: job.url, code: e.code === 'access' ? 'access' : 'unavailable', error: e.message || 'Не удалось прочитать карточку'}); }
       catch { /* The persisted lease recovers a lost result after expiry. */ }
@@ -354,9 +358,9 @@ async function runSlot(slot, client, windowId) {
     await showStatus(e.message || 'Нет связи с PaintWatch. Проверьте, что приложение запущено');
   } finally {
     const owned = liveTabs.get(slot);
-    if (owned) {
+    if (owned && epoch === cleanupEpoch) {
       try { await closeOwned(owned, owned.key); }
-      finally { liveTabs.delete(slot); }
+      finally { if (liveTabs.get(slot) === owned) liveTabs.delete(slot); }
     }
   }
 }
@@ -387,17 +391,21 @@ async function tick() {
       await bounded(chrome.storage.local.set({client, workerId}), CHROME_TIMEOUT);
       registered = true;
     }
+    // A runtime.reload() can leave an unpacked MV3 extension asleep. Reset only
+    // stale local slots and keep the current worker, alarms and pairing alive.
+    if (status.stalled && status.idle_seconds >= 120 && status.ready > 0 && !status.active &&
+        !status.verification?.length && Date.now() - (config.lastRestart || 0) >= 600000 &&
+        [...active.values()].every(task => Date.now() - task.startedAt >= 20000)) {
+      await bounded(chrome.storage.local.set({lastRestart: Date.now()}), CHROME_TIMEOUT);
+      cleanupEpoch++;
+      active.clear();
+      liveTabs.clear();
+      cleanedRules = false;
+      await cleanupTabs();
+      await showStatus('Восстанавливаем очередь проверок');
+    }
     if (await cleanupBrowser(config)) return;
     if (!audit) await cleanupTabs();
-    // Last resort after two minutes of real backlog without any server jobs.
-    if (status.stalled && status.idle_seconds >= 120 && status.ready > 0 && !status.active &&
-        !status.verification?.length && Date.now() - (config.lastRestart || 0) >= 600000) {
-      await bounded(chrome.storage.local.set({lastRestart: Date.now()}), CHROME_TIMEOUT);
-      await showStatus('Очередь простаивает. Перезапускаем расширение');
-      await chrome.alarms.create('paintwatch', {periodInMinutes: 0.5});
-      chrome.runtime.reload();
-      return;
-    }
     if (status.protocol !== 2 || status.wb_price_kind !== 'wb_wallet' || status.availability_status !== true) throw new Error('Обновите приложение PaintWatch до версии 0.4.5');
     if (!status.monitoring) { await showStatus('Связь есть. Включите мониторинг в PaintWatch'); return; }
     const capacity = Math.min(32, status.parallelism);
@@ -409,8 +417,14 @@ async function tick() {
       if (active.has(slot)) continue;
       remaining--;
       const task = runSlot(slot, client, window.id);
+      task.startedAt = Date.now();
       active.set(slot, task);
-      task.then(refill => { active.delete(slot); if (refill && !cleaning) schedule(0); }, () => { active.delete(slot); });
+      const finish = refill => {
+        if (active.get(slot) !== task) return;
+        active.delete(slot);
+        if (refill && !cleaning) schedule(0);
+      };
+      task.then(finish, () => finish(false));
     }
   } catch (e) { await showStatus(e.message || 'Нет связи с PaintWatch').catch(() => {}); }
   finally { pumping = false; schedule(); }

@@ -106,7 +106,7 @@ class Limits:
             self.reason = "Нет доступных заданий"
             return
         self.samples.append(data)
-        if len(self.samples) < 3 or now - self.last_change < 15:
+        if len(self.samples) < 3 or now < self.last_change + 15:
             return
         self.last_change = now
         cpu = sum(s.cpu for s in self.samples) / len(self.samples)

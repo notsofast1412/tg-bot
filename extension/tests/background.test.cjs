@@ -706,17 +706,37 @@ test('on restart recover only previous worker before taking new jobs',async()=>{
   assert.ok(e.calls.indexOf(reclaim[0])<e.calls.indexOf(next));
   assert.equal(next.body.worker,e.local.workerId);
 });
-test('stalled scheduler reload is throttled and skips verification and live jobs',async()=>{
+test('a stalled queue resets in place, throttled and respecting active work and verification',async()=>{
   const clock=new FakeClock(),e=environment({clock,count:0});
   const status={stalled:true,idle_seconds:125,ready:1,verification:['wb']};
-  let reloads=0;
-  e.context.chrome.runtime.reload=()=>reloads++;
   withStatus(e,status);
-  await e.context.tick();await e.settle(); assert.equal(reloads,0);
+  await e.context.tick();await e.settle(); assert.equal(e.local.lastRestart,undefined);
   status.verification=[]; status.active=1;
-  await e.context.tick();assert.equal(reloads,0);
+  await e.context.tick();assert.equal(e.local.lastRestart,undefined);
   status.active=0;
-  await e.context.tick();assert.equal(reloads,1);
-  await e.context.tick();await e.settle();assert.equal(reloads,1);
-  await clock.advance(600000);await e.context.tick();assert.equal(reloads,2);
+  await e.context.tick();await e.settle();
+  const first=e.local.lastRestart;
+  assert.equal(first,clock.now);
+  await clock.advance(5000);await e.context.tick();await e.settle();
+  assert.equal(e.local.lastRestart,first);
+  await clock.advance(600000);await e.context.tick();await e.settle();
+  assert.ok(e.local.lastRestart>first);
+});
+test('late response after a scheduler reset cannot touch the new job occupying that slot',async()=>{
+  const clock=new FakeClock(),e=environment({clock,count:2,hold:true,timeout:120000});
+  const status={stalled:false,active:0,ready:1};
+  withStatus(e,status);
+  await e.context.tick();await flush();
+  const oldTab=e.changed[0][0];
+  await clock.advance(22000);
+  Object.assign(status,{stalled:true,idle_seconds:125});
+  await e.context.tick();await flush();
+  const newTab=e.changed[1][0];
+  assert.ok(!e.tabs.has(oldTab));
+  e.pending.shift()();await flush();
+  assert.ok(e.tabs.has(newTab));
+  assert.equal(e.calls.filter(c=>c.url.endsWith('/result')).length,0);
+  e.pending.shift()();await e.settle();
+  assert.equal(e.calls.find(c=>c.url.endsWith('/result')).body.id,2);
+  assert.equal(e.tabs.size,1);
 });

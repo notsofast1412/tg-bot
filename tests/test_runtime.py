@@ -22,9 +22,12 @@ class ResourceTests(unittest.TestCase):
             self.assertIn("—", resource_summary(sampler.read(), 0))
 
     def test_feedback_hysteresis_rate_and_manual_cap(self):
-        guard = Limits()
-        auto = {"parallelism": "16", "auto_parallelism": "1"}
-        self.assertEqual(guard.capacity(auto), 12)
+        # Cross a power of two during the run. Subtracting the two monotonic
+        # timestamps at a 15s deadline can round the elapsed time down.
+        with patch("paintwatch.runtime.time.monotonic", return_value=290.002):
+            guard = Limits()
+            auto = {"parallelism": "16", "auto_parallelism": "1"}
+            self.assertEqual(guard.capacity(auto), 12)
 
         def window(cpu, free, count):
             start = guard.last_change
