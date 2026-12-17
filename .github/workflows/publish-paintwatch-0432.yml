@@ -1,0 +1,24 @@
+name: Publish PaintWatch 0.4.32 Windows test archive
+on:
+  push:
+    branches: [delivery/paintwatch-0.4.32-windows]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download the verified build and attach it to its prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          file=PaintWatch-0.4.32-Windows-x64.zip
+          gh api "repos/$GH_REPO/actions/artifacts/17098629739/zip" > "$file"
+          echo "1cd326f533f3856e60b49a7e39ca7a05712195438e70728c820909d32efafc9e  $file" | sha256sum -c -
+          gh release create paintwatch-0.4.32-test "$file" \
+            --target 812585fc6359b67606dfab916d4c88cd8a55deac \
+            --prerelease --latest=false --title 'PaintWatch 0.4.32 для Windows x64 — тестовая сборка' \
+            --notes 'Для обновления нужны обе части версии 0.4.32. Сделайте резервную копию, закройте PaintWatch через «Выход» и распакуйте архив целиком. Запустите PaintWatch.exe под прежней учётной записью Windows. На chrome://extensions обновите расширение из папки extension. При смене пути отключите старую копию, загрузите новую папку и подключите расширение кодом из настроек. Товары, история и пороги сохраняются. Вкладка «Статистика» и отчёт «Статус» в Telegram показывают результаты отдельно по WB и Ozon. Программа освобождает зависшие задания. При отсутствии цены WB с Кошельком проверка повторится через 5 минут, затем через 15 минут. Подтверждённое отсутствие товара сохраняет интервал 12 часов. Для мониторинга используйте отдельный профиль Chrome, поскольку автоочистка закрывает все вкладки профиля, кроме заглушки.'
