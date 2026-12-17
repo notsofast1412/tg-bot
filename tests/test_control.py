@@ -215,7 +215,7 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.bridge.job())
         with self.assertRaises(ValueError):
             self.control.execute(f"/verified {self.store.products()[0]['id']}")
-        self.assertIn("Параллельно: 8", self.control.execute("/status"))
+        self.assertIn("Активных проверок — 0/8", self.control.execute("/status"))
         for command in ("/interval -1", "/parallel 0", "/parallel 33"):
             with self.subTest(command=command), self.assertRaises(ValueError):
                 self.control.execute(command)
@@ -233,14 +233,14 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
         self.bridge.timing({"market": "wb"}, True, sold_out=True)
         self.bridge.timing({"market": "ozon"}, True)
         self.bridge.timing({"market": "ozon"}, False)
-        text = self.control.execute("/status")
+        text = self.control.execute("/details")
         self.assertIn("WB · цен 0 · закончились 1 · сбоев 0", text)
         self.assertIn("Ozon · цен 1 · закончились 0 · сбоев 1", text)
 
     async def test_status_button_breaks_down_current_problems(self):
         self.assertIn(
             "Проблем: 0 · WB: 0 · Ozon: 0 · Служебные: 0",
-            self.control.execute("/status"),
+            self.control.execute("/details"),
         )
         self.seed_card_errors(5)
         self.store.enable(1, False)
@@ -253,10 +253,15 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
         self.api.call.return_value = [self.update(1, "📊 Статус")]
         with patch("time.time", return_value=self.control.started + 91):
             await self.control.poll(self.api, "fixture")
-        self.assertIn(
-            "Проблем: 5 · WB: 1 · Ozon: 3 · Служебные: 1",
-            self.api.send.call_args.args[1],
-        )
+            self.assertIn(
+                "Проблем: 5 · WB: 1 · Ozon: 3 · Служебные: 1",
+                self.control.execute("/details"),
+            )
+        result = self.api.send.call_args.args[1]
+        wb, ozon = result.split("🔵 Ozon")
+        self.assertIn("Ошибок — 1\nЗакончилось — 0", wb)
+        self.assertIn("Ошибок — 3\nЗакончилось — 1", ozon)
+        self.assertTrue(self.api.send.call_args.kwargs["entities"])
 
     async def test_events_button_reports_market_totals_and_examples_independently(self):
         self.seed_card_errors(12)

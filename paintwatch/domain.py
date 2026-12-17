@@ -82,6 +82,30 @@ def rub(value):
     return "—" if value is None else f"{value / 100:,.2f} ₽".replace(",", " ")
 
 
+def can_count(tag):
+    """Only the leading number after # describes the pack. A zero is not a divisor."""
+    match = re.match(r"#([0-9]+)", tag or "")
+    return max(1, int(match[1])) if match else 1
+
+
+def can_price(price, tag):
+    """Divide integer kopecks, rounding ties up, without changing the pack price."""
+    if price is None:
+        return None
+    count = can_count(tag)
+    return (price + count // 2) // count
+
+
+def current_can_price(product):
+    if (
+        product["issue"]
+        or product["status"] not in CURRENT_PRICE_STATUSES
+        or product["failures"]
+    ):
+        return None
+    return can_price(product["price"], product["tag"])
+
+
 def display_time(value):
     return (
         datetime.fromtimestamp(value, timezone(timedelta(hours=3))).strftime(

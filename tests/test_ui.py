@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from paintwatch.domain import parse_ref
+from paintwatch.domain import Snapshot, parse_ref
 from paintwatch.platform import SecretStore
 from paintwatch.store import Store
 
@@ -239,6 +239,27 @@ class WindowTests(unittest.TestCase):
         w.monitor_button.invoke()
         self.assertEqual(self.store.setting("monitoring"), "0")
         self.assertTrue(all(p["enabled"] for p in self.store.products()))
+
+    def test_price_per_can_column_tracks_change_of_tag_and_sorts_numerically(self):
+        window = self.window
+        refs = [parse_ref("111", "wb"), parse_ref("222", "ozon")]
+        for pid, ref in enumerate(refs, 1):
+            self.store.add([ref], "Краска", "#arton")
+            self.store.record(pid, Snapshot(ref, "Краска", pid * 50000), 500)
+        window.refresh()
+        self.assertEqual(window.tree.set("2", "can_price"), "1 000.00 ₽")
+        self.store.edit(2, "Краска", "#6arton", None, "", "", "")
+        window.refresh()
+        window.sort_products("can_price")
+        self.assertEqual(window.tree.get_children(), ("2", "1"))
+        self.assertEqual(window.tree.set("2", "can_price"), "166.67 ₽")
+        self.assertEqual(window.tree.set("2", "price"), "1 000.00 ₽")
+        window.tree.selection_set("2")
+        window.show_details()
+        self.assertIn("6 шт. · 166.67 ₽ за баллончик", window.details.get())
+        self.store.record(2, Snapshot(refs[1], "Краска", None, available=False), 500)
+        window.refresh()
+        self.assertEqual(window.tree.set("2", "can_price"), "—")
 
     def test_filters_error_counts_and_numeric_sort_with_unknown_price(self):
         w = self.window
