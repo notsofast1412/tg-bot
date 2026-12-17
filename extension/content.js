@@ -19,6 +19,16 @@
     // Leave a small margin for replying before the background worker's hard deadline.
     const deadline = Math.min(job.deadline ? job.deadline - Math.min(150, (job.timeout_ms || 20000) * 0.05) : Date.now() + 20000, Date.now() + 120000);
     if (job.documentId && job.documentId !== documentId) return error('Документ карточки уже изменился');
+    if (!job.turbo) return readCard(current, job, deadline);
+    // Use a very short single iteration so CSS completion handlers still fire.
+    // No style is installed on a manually opened page or a diagnostic request.
+    const style = document.createElement('style');
+    style.textContent = '*,*::before,*::after{animation-duration:1ms!important;animation-delay:0s!important;animation-iteration-count:1!important;transition-duration:1ms!important;transition-delay:0s!important;scroll-behavior:auto!important}';
+    document.documentElement.appendChild(style);
+    try { return await readCard(current, job, deadline); }
+    finally { style.remove(); }
+  }
+  async function readCard(current, job, deadline) {
     let allowArticle = false;
     const read = () => {
       const actual = parser.ref(location.href);
@@ -34,7 +44,7 @@
     };
     const immediate = read();
     if (immediate) return immediate;
-    const watcher = watch(read, Math.max(0, deadline - Date.now()));
+    const watcher = watch(read, Math.max(0, deadline - Date.now()), job.turbo);
     const controller = new AbortController();
     let graceTimer;
     try {
@@ -97,11 +107,11 @@
     }
     return false;
   }
-  function watch(read, ms) {
+  function watch(read, ms, turbo) {
     let timer, observer, finish, checkTimer;
     const until = Date.now() + ms;
     const promise = new Promise(resolve => {
-      let done = false, lastCheck = -Infinity, scheduledAt = Infinity;
+      let done = false, lastCheck = turbo ? Date.now() - 35 : -Infinity, scheduledAt = Infinity;
       finish = value => {
         if (done) return;
         done = true;
@@ -120,7 +130,9 @@
       observer = new MutationObserver(records => {
         if (done) return;
         const now = Date.now();
-        const delay = relevant(records) ? 50 : 450;
+        // In Turbo, coalesce unrelated carousel/timer updates more aggressively.
+        // Price, stock, seller and challenge changes still get their own fast path.
+        const delay = relevant(records) ? (turbo ? 35 : 50) : (turbo ? 1000 : 450);
         const at = Math.min(until, Math.max(now, lastCheck + delay));
         if (at <= now) return check();
         if (at >= scheduledAt) return;

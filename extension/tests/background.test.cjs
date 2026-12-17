@@ -638,3 +638,33 @@ test('three failed sweeps defer cleanup while monitoring continues with a keeper
   assert.equal(e.calls.filter(c => c.url.endsWith('/result')).length, 1);
   assert.ok([...e.tabs.values()].some(t => t.url === keeperUrl));
 });
+
+test('Turbo limits third-party fonts and pings only in owned tabs, with independent media settings', async () => {
+  for (const lightweight of [true, false]) {
+    const e = environment({local: {turbo: true, lightweight}, hold: true, parallelism: 2, count: 2});
+    const collect = e.context.chrome.tabs.sendMessage;
+    e.context.chrome.tabs.sendMessage = (id, message) => {
+      if (message.type === 'paintwatch.collect') assert.equal(message.job.turbo, true);
+      return collect(id, message);
+    };
+    await e.context.tick(); await flush();
+    const ids = e.changed.map(([id]) => id);
+    assert.equal(ids.length, 2);
+    assert.equal(e.rules.size, lightweight ? 4 : 2);
+    for (const id of ids) {
+      const rules = [...e.rules.values()].filter(r => r.condition.tabIds[0] === id);
+      const third = rules.find(r => r.condition.domainType === 'thirdParty');
+      assert.equal(third.action.type, 'block');
+      assert.deepEqual(third.condition.resourceTypes, ['font', 'ping']);
+      assert.deepEqual(third.condition.initiatorDomains, ['ozon.ru', 'wildberries.ru']);
+      assert.deepEqual(third.condition.tabIds, [id]);
+      assert.equal(rules.some(r => r.condition.resourceTypes.includes('image')), lightweight);
+    }
+    e.pending.shift()(); await flush();
+    assert.equal(e.rules.size, lightweight ? 2 : 1);
+    e.pending.shift()(); await e.settle();
+    assert.equal(e.rules.size, 0);
+    assert.equal(e.tabs.size, 1);
+    assert.equal([...e.tabs.values()][0].url, keeperUrl);
+  }
+});

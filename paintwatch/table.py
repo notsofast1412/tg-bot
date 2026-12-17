@@ -42,7 +42,7 @@ class Table(ttk.Treeview):
         for k in self.titles:
             anchor = (
                 "e"
-                if k in ("price", "threshold")
+                if k in ("price", "can_price", "threshold")
                 else "center"
                 if k in ("id", "market")
                 else "w"

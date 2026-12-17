@@ -264,7 +264,8 @@
     // Common in-stock path: avoid reading layout and visiting every action and
     // recommendation if no possible stock label exists. Keep aria-only controls.
     const stockWords = /наличии|закончился|отсутствует|[\u200B-\u200D\uFEFF]/iu;
-    if (typeof doc.body?.textContent === 'string' && !stockWords.test(doc.body.textContent)) {
+    const bodyText = doc.body?.textContent;
+    if (typeof bodyText === 'string' && !stockWords.test(bodyText)) {
       let found = false;
       for (const node of doc.querySelectorAll('[aria-label]')) {
         if (stockWords.test(node.getAttribute('aria-label'))) { found = true; break; }

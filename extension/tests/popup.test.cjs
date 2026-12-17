@@ -5,7 +5,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 function popup(reply, {tabs, scripting} = {}) {
   const calls = [], saved = [], elements = {};
-  for (const id of ['key', 'status', 'cleanupResult', 'lightweight', 'autoCleanup', 'cleanup', 'connect', 'check', 'open', 'diagnose', 'report']) {
+  for (const id of ['key', 'status', 'cleanupResult', 'lightweight', 'turbo', 'autoCleanup', 'cleanup', 'connect', 'check', 'open', 'diagnose', 'report']) {
     elements[id] = {value: '', textContent: '', hidden: true, focus() {}, select() { this.selected = true; }};
   }
   const context = vm.createContext({URL, document: {getElementById: id => elements[id]},
@@ -99,4 +99,17 @@ test('cleanup button requests a paused sweep and displays a rejected request', a
   const rejected = popup({error: 'Сначала подключите расширение'});
   await rejected.elements.cleanup.onclick();
   assert.match(rejected.elements.status.textContent, /Сначала подключите/);
+});
+
+test('Turbo is opt-in, independent of lightweight and can be switched back off', async () => {
+  const e = popup({ok: true});
+  await Promise.resolve();
+  assert.equal(e.elements.turbo.checked, false);
+  for (const value of [true, false]) {
+    e.elements.turbo.checked = value;
+    await e.elements.turbo.onchange();
+    assert.deepEqual(e.saved.at(-1), {turbo: value});
+    assert.equal(e.elements.lightweight.checked, true);
+    assert.equal(e.elements.autoCleanup.checked, true);
+  }
 });

@@ -69,20 +69,29 @@ function showProgress(text) {
   nextProgressAt = Date.now() + 500;
   showStatus(text).catch(() => {});
 }
-function mediaRuleId(tabId) { return tabId % 2147483646 + 1; }
-async function blockMedia(tabId) {
-  if (!chrome.declarativeNetRequest) throw new Error('Разрешите PaintWatch блокировать фото и видео в настройках расширения или отключите экономный режим');
-  const id = mediaRuleId(tabId);
-  await chrome.declarativeNetRequest.updateSessionRules({removeRuleIds: [id], addRules: [{
+// Keep resource rules scoped to a newly created check tab. Both rules fit in
+// one atomic Chrome update. Restore ownership from older extension sessions too.
+function resourceRules(tabId, media, turbo) {
+  const base = tabId % 1073741823 + 1;
+  const rule = (id, extra) => ({
     id, priority: 1, action: {type: 'block'},
-    condition: {tabIds: [tabId], initiatorDomains: ['ozon.ru', 'wildberries.ru'], resourceTypes: ['image', 'media']}
-  }]});
-  return id;
+    condition: {tabIds: [tabId], initiatorDomains: ['ozon.ru', 'wildberries.ru'], ...extra}
+  });
+  const rules = [];
+  if (media) rules.push(rule(base, {resourceTypes: ['image', 'media']}));
+  if (turbo) rules.push(rule(base + 1073741823, {
+    resourceTypes: ['font', 'ping'], domainType: 'thirdParty'
+  }));
+  return rules;
+}
+function ownedRuleIds(owned) {
+  return owned.ruleIds || (owned.mediaRule ? [owned.mediaRule] : []);
 }
 async function clearMedia(owned) {
-  if (!owned.mediaRule) return true;
+  const removeRuleIds = ownedRuleIds(owned);
+  if (!removeRuleIds.length) return true;
   try {
-    await chrome.declarativeNetRequest.updateSessionRules({removeRuleIds: [owned.mediaRule]});
+    await chrome.declarativeNetRequest.updateSessionRules({removeRuleIds});
     return true;
   } catch { return false; }
 }
@@ -178,7 +187,7 @@ async function cleanupTabs() {
   }
   if (!cleanedRules && chrome.declarativeNetRequest) {
     try {
-      const liveRules = new Set([...liveTabs.values()].map(tab => tab.mediaRule));
+      const liveRules = new Set([...liveTabs.values()].flatMap(ownedRuleIds));
       const rules = await bounded(chrome.declarativeNetRequest.getSessionRules(), 1500);
       const stale = rules.filter(rule => !liveRules.has(rule.id)).map(rule => rule.id);
       if (stale.length) await bounded(chrome.declarativeNetRequest.updateSessionRules({removeRuleIds: stale}), 1500);
@@ -250,9 +259,10 @@ async function cleanupBrowser(config) {
 }
 async function openJob(job, slot, deadline, windowId) {
   const epoch = cleanupEpoch;
-  const {lightweight} = await bounded(chrome.storage.local.get('lightweight'), CHROME_TIMEOUT);
+  const {lightweight, turbo} = await bounded(chrome.storage.local.get(['lightweight', 'turbo']), CHROME_TIMEOUT);
+  job.turbo = turbo === true;
   if (Date.now() >= deadline || epoch !== cleanupEpoch) throw new Error('Время проверки истекло');
-  const stagingUrl = lightweight === false ? null : chrome.runtime.getURL('idle.html') + '#check-' + crypto.randomUUID();
+  const stagingUrl = lightweight === false && !job.turbo ? null : chrome.runtime.getURL('idle.html') + '#check-' + crypto.randomUUID();
   const tab = await chrome.tabs.create({windowId, url: stagingUrl || job.url, active: false});
   const owned = {id: tab.id, url: job.url, stagingUrl, key: `check_tab_${tab.id}`};
   if (Date.now() >= deadline || epoch !== cleanupEpoch) {
@@ -265,11 +275,13 @@ async function openJob(job, slot, deadline, windowId) {
     await closeOwned(owned, owned.key, epoch !== cleanupEpoch);
     throw new Error('Время проверки истекло');
   };
-  if (stagingUrl) owned.mediaRule = mediaRuleId(tab.id);
+  const rules = resourceRules(tab.id, lightweight !== false, job.turbo);
+  owned.ruleIds = rules.map(rule => rule.id);
   await bounded(chrome.storage.session.set({[owned.key]: owned, owned}), CHROME_TIMEOUT);
   await stillLive();
   if (stagingUrl) {
-    await blockMedia(tab.id);
+    if (!chrome.declarativeNetRequest) throw new Error('Разрешите блокировку ресурсов для PaintWatch или отключите экономию и Турбо');
+    await chrome.declarativeNetRequest.updateSessionRules({removeRuleIds: owned.ruleIds, addRules: rules});
     await stillLive();
     const current = await chrome.tabs.get(tab.id);
     if ((current.pendingUrl || current.url) !== stagingUrl) throw new Error('Проверочная вкладка была изменена');

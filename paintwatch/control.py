@@ -7,10 +7,11 @@ import re
 import time
 
 from .add_dialog import AddDialog, CANCEL
-from .domain import money, rub
+from .domain import current_can_price, money, rub
 from .mentions import ALLOWED_UPDATES, GROUP_COMMANDS, GroupMentions
+from .report import status_report
 from .store import CARD_ALERT_THRESHOLDS
-from .telegram import Telegram, TelegramError
+from .telegram import Telegram, TelegramError, bold_lines
 
 
 BUTTONS = {
@@ -35,12 +36,13 @@ KEYBOARD = {
     "is_persistent": True,
     "input_field_placeholder": "Выберите действие или введите команду",
 }
-MENU_VERSION = "0.4.25"
+MENU_VERSION = "0.4.34"
 COMMANDS = [
     {"command": command, "description": description}
     for command, description in (
         ("start", "Обновить кнопки управления"),
-        ("status", "Состояние мониторинга"),
+        ("status", "Мониторинг, скорость и ресурсы ВМ"),
+        ("details", "Подробности проверок и служебных ошибок"),
         ("scan", "Проверить все цены сейчас"),
         ("run", "Включить расписание"),
         ("stop", "Остановить мониторинг и разовый обход"),
@@ -70,7 +72,8 @@ COMMANDS = [
 
 HELP = """PaintWatch — управление
 /id — ваш Telegram ID
-/status — состояние и нагрузка
+/status — состояние, скорость и ресурсы ВМ
+/details — подробная статистика и служебные ошибки
 /run /stop — включить / остановить мониторинг
 /products [страница] — список товаров (ID из первого столбца)
 /add #тег ссылка [ссылка…] — добавить товары
@@ -102,6 +105,7 @@ class TelegramControl:
     def __init__(self, store, vault, bridge=None):
         self.store, self.vault, self.bridge = store, vault, bridge
         self.started = time.time()
+        self.uptime_since = time.monotonic()
         self.menu_retry_at = 0
         self.group = None
 
@@ -173,7 +177,11 @@ class TelegramControl:
             if command == "/start":
                 dialog.cancel()
             return HELP
-        if command == "/status":
+        if command in ("/status", "/report"):
+            return status_report(
+                self.store, self.bridge, time.monotonic() - self.uptime_since
+            )
+        if command == "/details":
             products = self.store.products()
             card_errors = Counter(
                 p["market"] for p in products if p["enabled"] and p["issue"]
@@ -257,12 +265,18 @@ class TelegramControl:
                 raise ValueError("Страница должна быть от 1")
             products = list(reversed(self.store.products()))
             rows = products[(page - 1) * 15 : page * 15]
+
+            def description(p):
+                unit = current_can_price(p)
+                price = rub(p["price"]) if unit is not None else "—"
+                if unit is not None and unit != p["price"]:
+                    price += f" · {rub(unit)}/шт."
+                state = p["status"] if p["enabled"] else "пауза"
+                return f"#{p['id']} {p['market'].upper()} {p['article']} {p['tag']} · {price} · {state}"
+
             return (
                 f"Товары · страница {page}/{max(1, (len(products) + 14) // 15)}\n"
-                + "\n".join(
-                    f"#{p['id']} {p['market'].upper()} {p['article']} {p['tag']} · {rub(p['price'])} · {'пауза' if not p['enabled'] else p['status']}"
-                    for p in rows
-                )
+                + "\n".join(description(p) for p in rows)
             )
         if command in ("/errors", "/events"):
             sections = []
@@ -396,13 +410,27 @@ class TelegramControl:
                 continue
             if uid != self.owner():
                 continue
+            command = BUTTONS.get(text, text).split("@", 1)[0].split(maxsplit=1)
+            report = bool(command and command[0].lower() in ("/status", "/report"))
             try:
-                answer = self.execute(text, fingerprint)
+                # The CPU measurement must not block the monitor's event loop.
+                if report:
+                    answer = await asyncio.to_thread(self.execute, text, fingerprint)
+                else:
+                    answer = self.execute(text, fingerprint)
             except (ValueError, OverflowError) as error:
                 answer = "Ошибка: " + str(error)[:500]
+            entities = (
+                bold_lines(
+                    answer, ("🟢", "🟠", "⏸", "🔄 Разовая", "🟣", "🔵", "💻", "📈")
+                )
+                if report
+                else None
+            )
             await api.send(
                 uid,
                 answer,
+                entities=entities,
                 reply_markup=self.add_dialog(fingerprint).markup() or KEYBOARD,
             )
 

@@ -11,6 +11,8 @@ from .bridge import BrowserBridge
 from .domain import (
     CURRENT_PRICE_STATUSES,
     WB_WALLET_MISSING,
+    can_count,
+    current_can_price,
     display_time,
     money,
     parse_batch,
@@ -370,6 +372,7 @@ class Window:
                 ("market", "Площадка", 100),
                 ("name", "Товар", 164),
                 ("price", "Цена", 102),
+                ("can_price", "За баллончик", 133),
                 ("threshold", "Порог", 102),
                 ("tag", "Тег", 88),
                 ("status", "Статус", 175),
@@ -686,6 +689,7 @@ class Window:
                         "Ozon" if p["market"] == "ozon" else "WB",
                         p["name"],
                         "—" if p["issue"] == WB_WALLET_MISSING else rub(p["price"]),
+                        rub(p["can_price"]),
                         rub(p["threshold"]),
                         p["tag"],
                         p["status"],
@@ -704,6 +708,7 @@ class Window:
         self.products = self.store.products()
         issues = {"wb": 0, "ozon": 0}
         for p in self.products:
+            p["can_price"] = current_can_price(p)
             p["below_threshold"] = (
                 p["enabled"]
                 and not p["issue"]
@@ -813,6 +818,9 @@ class Window:
             status = p["issue"] or p["status"]
             if p["issue"] == WB_WALLET_MISSING and p["price"] is not None:
                 status += f" · Последняя цена {rub(p['price'])}"
+            unit = current_can_price(p)
+            if unit is not None:
+                status += f" · {can_count(p['tag'])} шт. · {rub(unit)} за баллончик"
             schedule = (
                 f"Следующая проверка {display_time(p['next_check'])}"
                 if p["enabled"]
@@ -1257,7 +1265,7 @@ class ProductDialog:
     def tag_hint(self):
         tag = next(t for t in self.window.store.tags() if t["name"] == self.tag.get())
         self.hint.set(
-            f"Порог тега: {rub(tag['threshold'])}. Цена должна быть строго ниже. Количество и объём из тега не вычисляются."
+            f"Порог тега {rub(tag['threshold'])} за весь товар. По тегу {can_count(tag['name'])} шт. Уведомление при цене строго ниже порога."
         )
 
     def save(self):

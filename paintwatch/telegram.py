@@ -4,7 +4,7 @@ import re
 import time
 import httpx
 
-from .domain import CURRENT_PRICE_STATUSES, display_time, rub
+from .domain import CURRENT_PRICE_STATUSES, can_count, can_price, display_time, rub
 
 
 class TelegramError(Exception):
@@ -96,6 +96,18 @@ class Telegram:
         await self.client.aclose()
 
 
+def bold_lines(text, prefixes):
+    """Telegram counts offsets in UTF-16 code units, even for emoji."""
+    entities = []
+    offset = 0
+    for line in text.split("\n"):
+        size = len(line.encode("utf-16-le")) // 2
+        if line.startswith(prefixes):
+            entities.append({"type": "bold", "offset": offset, "length": size})
+        offset += size + 1
+    return entities
+
+
 def notification(event):
     market = (
         "Ozon — цена по карте"
@@ -109,7 +121,17 @@ def notification(event):
         else ""
     )
     title = "🔻 Цена снизилась ещё!" if previous is not None else "🔻 Цена ниже порога!"
-    return f"{title}\n\n{event['name'][:250]}\n{market}\nЦена: {rub(event['current_price'])}\n{change}Порог: {rub(event['threshold'])}\nТег: {event['tag']}\nПроверено: {display_time(event['last_success'])}\nСобытие №{event['id']}\n\n{event['url']}"
+    price, tag = event["current_price"], event["tag"]
+    count = can_count(tag)
+    pack = f"Набор {count} шт. — {rub(price)}\n" if count > 1 else ""
+    name = " ".join(event["name"].split())[:250]
+    return (
+        f"{title}\n\n{name}\n{market}\n\n"
+        f"💰 За баллончик — {rub(can_price(price, tag))}\n"
+        f"{pack}{change}Порог — {rub(event['threshold'])}\n"
+        f"{tag}  ·  {display_time(event['last_success'])}\n"
+        f"Событие №{event['id']}\n\n{event['url']}"
+    )
 
 
 async def deliver(store, vault):
@@ -155,7 +177,10 @@ async def deliver(store, vault):
             if event is None:
                 continue
             try:
-                await api.send(chat_id, notification(event))
+                message = notification(event)
+                await api.send(
+                    chat_id, message, entities=bold_lines(message, ("🔻", "💰"))
+                )
             except TelegramError as error:
                 store.delivery(
                     event["id"],

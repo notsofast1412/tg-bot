@@ -2,8 +2,26 @@ const cleanupResult = document.getElementById('cleanupResult');
 const key = document.getElementById('key');
 const status = document.getElementById('status');
 const lightweight = document.getElementById('lightweight');
+const turbo = document.getElementById('turbo');
 const autoCleanup = document.getElementById('autoCleanup');
-chrome.storage.local.get(['key', 'status', 'lightweight', 'autoCleanup', 'lastCleanupMessage']).then(saved => { cleanupResult.textContent = saved.lastCleanupMessage || ''; key.value = saved.key || ''; status.textContent = saved.status || 'Вставьте код подключения'; lightweight.checked = saved.lightweight !== false; autoCleanup.checked = saved.autoCleanup !== false; });
+chrome.storage.local.get(['key', 'status', 'lightweight', 'turbo', 'autoCleanup', 'lastCleanupMessage']).then(saved => {
+  cleanupResult.textContent = saved.lastCleanupMessage || '';
+  key.value = saved.key || '';
+  status.textContent = saved.status || 'Вставьте код подключения';
+  lightweight.checked = saved.lightweight !== false;
+  turbo.checked = saved.turbo === true;
+  autoCleanup.checked = saved.autoCleanup !== false;
+});
+turbo.onchange = async () => {
+  turbo.disabled = true;
+  try {
+    await chrome.storage.local.set({turbo: turbo.checked});
+    status.textContent = turbo.checked ? 'Турбо включён для новых проверок' : 'Турбо выключен для новых проверок';
+  } catch {
+    turbo.checked = !turbo.checked;
+    status.textContent = 'Не удалось сохранить режим Турбо';
+  } finally { turbo.disabled = false; }
+};
 autoCleanup.onchange = async () => {
   try {
     await chrome.storage.local.set({autoCleanup: autoCleanup.checked});

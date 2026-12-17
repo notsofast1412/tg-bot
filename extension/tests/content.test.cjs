@@ -5,15 +5,17 @@ const path = require('node:path');
 const vm = require('node:vm');
 const {webcrypto: crypto} = require('node:crypto');
 const {FakeClock, flush} = require('./fake_clock.cjs');
-async function collect({market = 'ozon', walletPrices, status = 200, body = '<html>Not JSON</html>', navigation = 200, visible = false, soldOut = false, redirect = false, retryAfter = null, mutate = false, documentId, mutationDelay = 5, seller = false, timeout = 200} = {}) {
-  let callback, requests = 0;
+async function collect({turbo = false, market = 'ozon', walletPrices, status = 200, body = '<html>Not JSON</html>', navigation = 200, visible = false, soldOut = false, redirect = false, retryAfter = null, mutate = false, documentId, mutationDelay = 5, seller = false, timeout = 200} = {}) {
+  let callback, requests = 0, style, removed = false;
   const article = market === 'wb' ? '708052242' : '196525150';
   const url = market === 'wb' ? `https://www.wildberries.ru/catalog/${article}/detail.aspx` : redirect ? `https://www.ozon.ru/search/?product_id=${article}` : `https://www.ozon.ru/product/${article}/`;
   let observer, detected = visible;
   const price = {kind: 'visible', price: market === 'wb' ? 26100 : 38000, price_kind: market === 'wb' ? 'wb_wallet' : 'ozon_card', currency: 'RUB', name: 'Краска'};
   const context = vm.createContext({URL, URLSearchParams, AbortController, crypto,
     MutationObserver: class { constructor(fn) { observer = fn; } observe() { if (mutate) setTimeout(() => { detected = true; observer(); }, mutationDelay); } disconnect() {} },
-    document: {body: {innerText: 'Краска'}, querySelector: () => null},
+    document: {body: {innerText: 'Краска'}, querySelector: () => null,
+      createElement: name => {assert.equal(name, 'style'); return {remove() {removed = true;}};},
+      documentElement: {appendChild: node => {style = node.textContent;}}},
     performance: {getEntriesByType: () => [{responseStatus: navigation}]}, location: new URL(url),
     setTimeout, clearTimeout,
     fetch: async (target, options) => {
@@ -27,8 +29,8 @@ async function collect({market = 'ozon', walletPrices, status = 200, body = '<ht
   context.PaintWatchExtract.wbPriceValues = () => new Set(walletPrices ?? (detected ? [price.price] : []));
   context.PaintWatchExtract.visible = () => detected ? price : null;
   context.PaintWatchExtract.soldOut = () => soldOut && detected ? {kind: 'sold_out', availability: 'out_of_stock', evidence: redirect ? 'ozon_sold_out_search' : 'product_sold_out_heading'} : null;
-  const result = await new Promise(resolve => callback({type: 'paintwatch.collect', job: {market, article, variant: '', wb_dest: '-1257786', documentId, timeout_ms: timeout, deadline: Date.now() + timeout, seller: seller ? '123' : ''}}, {}, resolve));
-  return {result, requests};
+  const result = await new Promise(resolve => callback({type: 'paintwatch.collect', job: {turbo, market, article, variant: '', wb_dest: '-1257786', documentId, timeout_ms: timeout, deadline: Date.now() + timeout, seller: seller ? '123' : ''}}, {}, resolve));
+  return {result, requests, style, removed};
 }
 test('a non-JSON API response is not automatically labelled as a CAPTCHA', async () => {
   const {result, requests} = await collect();
@@ -119,12 +121,12 @@ test('access restrictions are not downgraded to a sold-out result', async () => 
   const {result, requests} = await collect({redirect: true, soldOut: true, visible: true, navigation: 403});
   assert.equal(result.code, 'access'); assert.equal(result.kind, undefined); assert.equal(requests, 0);
 });
-function observedCollector() {
+function observedCollector(turbo = false) {
   const clock = new FakeClock();
   let callback, observer, reads = 0, price = null, result, disconnected = false;
   const context = vm.createContext({URL, URLSearchParams, AbortController, crypto, Date: clock.Date,
     setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout,
-    document: {body: {innerText: 'Краска'}, documentElement: {}, querySelector: () => null},
+    document: {body: {innerText: 'Краска'}, documentElement: {appendChild() {}}, createElement: () => ({remove() {}}), querySelector: () => null},
     location: new URL('https://www.wildberries.ru/catalog/708052242/detail.aspx'),
     performance: {getEntriesByType: () => [{responseStatus: 200}]},
     MutationObserver: class {constructor(fn) {observer = fn;} observe() {} disconnect() {disconnected = true;}},
@@ -134,7 +136,7 @@ function observedCollector() {
   for (const file of ['extractor.js', 'content.js']) vm.runInContext(fs.readFileSync(path.join(__dirname, '..', file), 'utf8'), context);
   context.PaintWatchExtract.visible = () => {reads++; return price;};
   context.PaintWatchExtract.soldOut = () => null;
-  callback({type: 'paintwatch.collect', job: {market: 'wb', article: '708052242', variant: '', timeout_ms: 1000, deadline: clock.now + 1000}}, {}, value => {result = value;});
+  callback({type: 'paintwatch.collect', job: {turbo, market: 'wb', article: '708052242', variant: '', timeout_ms: 1000, deadline: clock.now + 1000}}, {}, value => {result = value;});
   return {
     clock, reads: () => reads, result: () => result, disconnected: () => disconnected,
     mutate: (available = false, records) => {
@@ -178,4 +180,45 @@ test('unrelated updates are cheap and cannot delay an incoming price', async () 
   await flush();
   assert.equal(e.result().price, 27800);
   assert.equal(e.clock.timers.size, 0);
+});
+
+test('Turbo limits CSS animations only for verified documents and removes the style on exit', async () => {
+  for (const market of ['wb', 'ozon']) {
+    const normal = await collect({market, visible: true});
+    assert.equal(normal.style, undefined);
+    const fast = await collect({market, visible: true, turbo: true});
+    assert.match(fast.style, /animation-duration:1ms/);
+    assert.match(fast.style, /transition-duration:1ms/);
+    assert.equal(fast.removed, true);
+    assert.deepEqual({...fast.result}, {...normal.result});
+    assert.equal(fast.requests, 0);
+    for (const navigation of [403, 429]) {
+      const paused = await collect({market, turbo: true, navigation});
+      assert.equal(paused.style, undefined);
+      assert.equal(paused.result.code, navigation === 429 ? 'rate_limit' : 'access');
+    }
+    const empty = await collect({market, turbo: true, visible: true, soldOut: true});
+    assert.equal(empty.result.kind, 'sold_out');
+    assert.equal(empty.removed, true);
+    const error = await collect({market, turbo: true, visible: true, seller: true});
+    assert.equal(error.removed, true);
+    assert.equal(error.result.price, undefined);
+  }
+});
+test('Turbo skips noisy changes but a real price wakes the observer before the deadline', async () => {
+  const e = observedCollector(true);
+  for (let i = 0; i < 24; i++) {
+    e.mutate(false, [{type: 'characterData', target: {data: 'счётчик'}}]);
+    await e.clock.advance(35);
+  }
+  assert.equal(e.reads(), 2); // initial and name grace only
+  e.mutate(true, [{type: 'characterData', target: {data: '278 ₽'}}]);
+  await flush();
+  assert.equal(e.result().price, 27800);
+  assert.equal(e.clock.timers.size, 0);
+  const late = observedCollector(true);
+  await late.clock.advance(930);
+  late.mutate(true, [{type: 'characterData', target: {data: 'счётчик'}}]);
+  await late.clock.advance(20);
+  assert.equal(late.result().price, 27800);
 });
