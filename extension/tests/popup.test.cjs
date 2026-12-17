@@ -5,7 +5,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 function popup(reply, {tabs, scripting} = {}) {
   const calls = [], saved = [], elements = {};
-  for (const id of ['cleanupMinutes', 'key', 'status', 'cleanupResult', 'lightweight', 'autoCleanup', 'cleanup', 'connect', 'check', 'open', 'diagnose', 'report']) {
+  for (const id of ['key', 'status', 'cleanupResult', 'lightweight', 'autoCleanup', 'cleanup', 'connect', 'check', 'open', 'diagnose', 'report']) {
     elements[id] = {value: '', textContent: '', hidden: true, focus() {}, select() { this.selected = true; }};
   }
   const context = vm.createContext({URL, document: {getElementById: id => elements[id]},
@@ -99,14 +99,4 @@ test('cleanup button requests a paused sweep and displays a rejected request', a
   const rejected = popup({error: 'Сначала подключите расширение'});
   await rejected.elements.cleanup.onclick();
   assert.match(rejected.elements.status.textContent, /Сначала подключите/);
-});
-
-test('a new sweep interval resets only the old deadline', async () => {
-  const e = popup({ok: true});
-  await Promise.resolve();
-  assert.equal(e.elements.cleanupMinutes.value, '30');
-  e.elements.cleanupMinutes.value = '60';
-  await e.elements.cleanupMinutes.onchange();
-  assert.deepEqual(e.saved, [{cleanupMinutes: 60}, {removed: 'cleanupNextAt'}]);
-  assert.equal(e.calls[0].type, 'paintwatch.tick');
 });

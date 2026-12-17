@@ -3,23 +3,12 @@ const key = document.getElementById('key');
 const status = document.getElementById('status');
 const lightweight = document.getElementById('lightweight');
 const autoCleanup = document.getElementById('autoCleanup');
-const cleanupMinutes = document.getElementById('cleanupMinutes');
-chrome.storage.local.get(['cleanupMinutes', 'key', 'status', 'lightweight', 'autoCleanup', 'lastCleanupMessage']).then(saved => { cleanupMinutes.value = String(saved.cleanupMinutes || 30); cleanupResult.textContent = saved.lastCleanupMessage || ''; key.value = saved.key || ''; status.textContent = saved.status || 'Вставьте код подключения'; lightweight.checked = saved.lightweight !== false; autoCleanup.checked = saved.autoCleanup !== false; });
-cleanupMinutes.onchange = async () => {
-  try {
-    const minutes = Number(cleanupMinutes.value);
-    if (![10, 15, 30, 60, 120].includes(minutes)) throw Error();
-    await chrome.storage.local.set({cleanupMinutes: minutes});
-    await chrome.storage.local.remove('cleanupNextAt');
-    status.textContent = 'Период сохранён — ' + minutes + ' мин';
-    await chrome.runtime.sendMessage({type: 'paintwatch.tick'});
-  } catch { status.textContent = 'Не удалось сохранить период очистки'; }
-};
+chrome.storage.local.get(['key', 'status', 'lightweight', 'autoCleanup', 'lastCleanupMessage']).then(saved => { cleanupResult.textContent = saved.lastCleanupMessage || ''; key.value = saved.key || ''; status.textContent = saved.status || 'Вставьте код подключения'; lightweight.checked = saved.lightweight !== false; autoCleanup.checked = saved.autoCleanup !== false; });
 autoCleanup.onchange = async () => {
   try {
     await chrome.storage.local.set({autoCleanup: autoCleanup.checked});
     await chrome.storage.local.remove('cleanupNextAt');
-    status.textContent = autoCleanup.checked ? 'Автоочистка включена. Следующий запуск через ' + cleanupMinutes.value + ' мин' : 'Автоочистка выключена';
+    status.textContent = autoCleanup.checked ? 'Автоочистка включена: следующий запуск через 30 минут' : 'Автоочистка выключена';
     await chrome.runtime.sendMessage({type: 'paintwatch.tick'});
   } catch { status.textContent = 'Не удалось сохранить настройку автоочистки'; }
 };

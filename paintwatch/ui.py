@@ -211,10 +211,6 @@ class Window:
                 )
                 fields[key] = ttk.Label(panel, style="Number.TLabel")
                 fields[key].grid(row=3, column=i, sticky="w", pady=(3, 0))
-        self.health = ttk.Label(self.stats_tab, style="Muted.TLabel")
-        self.health.pack(anchor="w", pady=(1, 4))
-        self.resources = ttk.Label(self.stats_tab, style="Muted.TLabel")
-        self.resources.pack(anchor="w", pady=(0, 2))
         self.stats_queue = ttk.Label(self.stats_tab, font=("Segoe UI", -14, "bold"))
         self.stats_queue.pack(anchor="w", pady=(6, 10))
         ttk.Label(
@@ -230,21 +226,6 @@ class Window:
         self.stats_window.configure(
             text=f"Последние {stats['window_seconds']} с   ·   Обновлено в {time.strftime('%H:%M:%S')}"
         )
-        mode = (
-            f"Авто до {load['maximum']}  ·  {load['limit_reason']}"
-            if load["auto_parallelism"]
-            else "Ручной режим"
-        )
-        recovery = (
-            "Очередь простаивает более 90 с"
-            if load["stalled"]
-            else f"Освобождено заданий за сеанс — {load['recovered']}"
-        )
-        self.health.configure(
-            text=f"{mode}   ·   {recovery}",
-            foreground="#b13439" if load["stalled"] else "#1e5bd7",
-        )
-        self.resources.configure(text=load["resources"])
         self.stats_queue.configure(
             text=f"В работе {load['active']} из {load['parallelism']}   ·   Готовы к проверке {load['eligible']}   ·   Без успешной проверки {stats['unchecked']}"
         )
@@ -259,7 +240,7 @@ class Window:
                 else "В очереди мониторинга"
             )
             fields["state"].configure(
-                text=f"{state}   ·   В работе {load['active_by_market'][market]}   ·   Нет в наличии {load['stock_by_market'].get(market, 0)}",
+                text=f"{state}   ·   В работе {load['active_by_market'][market]}",
                 foreground="#b13439" if paused else "#50647d",
             )
             for key, label in fields.items():
@@ -494,12 +475,6 @@ class Window:
         self.owner_id = tk.StringVar(value=self.store.setting("owner_id"))
         self.interval = tk.StringVar(value=str(self.store.interval()))
         self.parallelism = tk.StringVar(value=str(self.store.parallelism()))
-        self.auto_parallelism = tk.BooleanVar(
-            value=self.store.setting("auto_parallelism", "0") == "1"
-        )
-        self.notify_stalls = tk.BooleanVar(
-            value=self.store.setting("notify_stalls", "1") == "1"
-        )
         self.check_timeout = tk.StringVar(value=str(self.store.check_timeout()))
         self.dest = tk.StringVar(value=self.store.setting("wb_dest", "-1257786"))
         self.startup = tk.BooleanVar(value=self.store.setting("autostart", "0") == "1")
@@ -548,9 +523,6 @@ class Window:
             ClipboardActions(entry)
             entry.pack(side="left")
             ttk.Label(pool, text=label).pack(side="left", padx=(4, 12))
-        ttk.Checkbutton(
-            pool, text="Авто до указанного лимита", variable=self.auto_parallelism
-        ).pack(side="left", padx=8)
         ttk.Label(form, text="Браузер мониторинга и ссылок").grid(
             row=5, column=0, sticky="w", pady=8
         )
@@ -563,16 +535,9 @@ class Window:
                 text="Открывать Chrome, если он закрылся во время проверок",
                 variable=self.auto_open_chrome,
             ).pack(side="left")
-        extra = ttk.Frame(form)
-        extra.grid(row=6, column=1, sticky="w", pady=10, padx=16)
         ttk.Checkbutton(
-            extra, text="Запускать при входе в Windows", variable=self.startup
-        ).pack(side="left")
-        ttk.Checkbutton(
-            extra,
-            text="Сообщать в ЛС о простое от 3 минут",
-            variable=self.notify_stalls,
-        ).pack(side="left", padx=12)
+            form, text="Запускать при входе в Windows", variable=self.startup
+        ).grid(row=6, column=1, sticky="w", pady=12, padx=16)
         ttk.Label(form, text="Код подключения расширения").grid(
             row=7, column=0, sticky="w", pady=8
         )
@@ -1034,8 +999,6 @@ class Window:
                     "owner_id": owner,
                     "interval": seconds,
                     "parallelism": parallelism,
-                    "auto_parallelism": int(self.auto_parallelism.get()),
-                    "notify_stalls": int(self.notify_stalls.get()),
                     "check_timeout": timeout,
                     "wb_dest": dest,
                     "autostart": int(self.startup.get()),

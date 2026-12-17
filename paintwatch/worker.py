@@ -10,7 +10,6 @@ from .browser import BrowserCollector
 from .control import TelegramControl
 from .domain import PriceError
 from .platform import chrome_window_open, open_normal_browser
-from .runtime import ResourceSampler
 from .telegram import Telegram, TelegramError, deliver
 
 
@@ -63,13 +62,9 @@ class Worker:
                 raise ValueError("Неизвестная площадка")
             label, url = VERIFICATION_SITES[value]
             if command == "open_site":
-                if self.bridge:
-                    self.bridge.set_verification(value, True)
                 open_normal_browser(url)
                 return f"Открыт сайт {label}. После проверки нажмите «Прошёл {label}»"
             count = self.store.resume_market_after_verification(value)
-            if self.bridge:
-                self.bridge.set_verification(value, False)
             return f"Проверка на {label} подтверждена. Карточек для повторной проверки — {count}"
         if command == "open":
             p = self.store.product(value)
@@ -146,7 +141,6 @@ class Worker:
         try:
             if self.bridge:
                 self.bridge.start()
-            sampler = ResourceSampler()
             next_recovery = 0.0
             while not self.stop_requested.is_set():
                 try:
@@ -174,13 +168,6 @@ class Worker:
                     if recovered:
                         self.events.put(
                             ("status", f"Освобождено зависших проверок — {recovered}")
-                        )
-                    if self.bridge.observe(sampler.read()):
-                        self.events.put(
-                            (
-                                "status",
-                                "Очередь простаивает более 90 секунд. Проверяю связь с Chrome",
-                            )
                         )
                     next_recovery = time.monotonic() + 5
                 self.check_chrome()

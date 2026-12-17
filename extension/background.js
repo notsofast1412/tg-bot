@@ -1,28 +1,8 @@
 importScripts('extractor.js');
 const BASE = 'http://127.0.0.1:18765';
-const workerId = crypto.randomUUID();
-let registered = false, lastAudit = -Infinity;
-function intervalMinutes(value) {
-  return [10, 15, 30, 60, 120].includes(value) ? value : 30;
-}
-function marketForTab(tab) {
-  try {
-    const url = new URL(tab.pendingUrl || tab.url);
-    if (url.origin === 'https://www.ozon.ru') return 'ozon';
-    if (url.origin === 'https://www.wildberries.ru') return 'wb';
-  } catch { /* Chrome may hide URLs outside the permitted sites. */ }
-  return null;
-}
-function protectDuringSweep(tab, status) {
-  const market = marketForTab(tab);
-  if (!market) return false;
-  const url = tab.pendingUrl || tab.url;
-  return tab.active || challengeRedirect(url, url) || status.verification?.includes(market) ||
-    status.paused_markets?.includes(market);
-}
+const CLEANUP_INTERVAL = 30 * 60 * 1000;
 const active = new Map();
 const liveTabs = new Map();
-const opening = new Set();
 const keeperRequests = new Map();
 let cleaning = false, cleanupEpoch = 0;
 let cleanedLegacy = false;
@@ -175,8 +155,7 @@ async function closeOwned(owned, key, force = false) {
       same = actual.market === expected.market && actual.article === expected.article && actual.variant === expected.variant;
     } catch { /* Repurposed by the user. */ }
   }
-  // A user who selected a marketplace tab may be solving an inline challenge.
-  if (tab && !(tab.active && marketForTab(tab)) && (same || force || challengeRedirect(url, owned.url))) {
+  if (tab && (same || force || challengeRedirect(url, owned.url))) {
     try {
       const keeper = await ensureKeeper(tab.windowId);
       if (keeper.id !== owned.id) await bounded(chrome.tabs.remove(owned.id), CHROME_TIMEOUT);
@@ -207,28 +186,15 @@ async function cleanupTabs() {
     } catch { /* Retry cleanup after a transient Chrome API failure. */ }
   }
 }
-// A Chrome restart can restore staging pages without their session data.
-async function auditTabs() {
-  const prefix = chrome.runtime.getURL('idle.html') + '#check-';
-  const tabs = await bounded(chrome.tabs.query({}), CHROME_TIMEOUT);
-  const live = new Set([...liveTabs.values()].map(t => t.id));
-  await Promise.allSettled(tabs.map(async tab => {
-    const url = tab.pendingUrl || tab.url;
-    if (live.has(tab.id) || opening.has(url) || !url?.startsWith(prefix)) return;
-    await closeOwned({id: tab.id, stagingUrl: url});
-  }));
-}
 async function cleanupBrowser(config) {
-  const minutes = intervalMinutes(config.cleanupMinutes);
-  const interval = minutes * 60000;
   if (cleaning) return true;
   if (!config.cleanupRequested) {
     if (config.autoCleanup === false) {
       if (config.cleanupNextAt !== undefined) await bounded(chrome.storage.local.remove('cleanupNextAt'), CHROME_TIMEOUT);
       return false;
     }
-    if (config.cleanupIntervalMs !== interval || !Number.isFinite(config.cleanupNextAt)) {
-      await bounded(chrome.storage.local.set({cleanupIntervalMs: interval, cleanupNextAt: Date.now() + interval}), CHROME_TIMEOUT);
+    if (config.cleanupIntervalMs !== CLEANUP_INTERVAL || !Number.isFinite(config.cleanupNextAt)) {
+      await bounded(chrome.storage.local.set({cleanupIntervalMs: CLEANUP_INTERVAL, cleanupNextAt: Date.now() + CLEANUP_INTERVAL}), CHROME_TIMEOUT);
       return false;
     }
     if (Date.now() < config.cleanupNextAt) { sweepFailures = 0; return false; }
@@ -247,22 +213,15 @@ async function cleanupBrowser(config) {
     let tabs = await bounded(chrome.tabs.query({}), 1500);
     // Verify a surviving tab before touching the others; never close the last one.
     await bounded(chrome.tabs.get(keeper.id), 1500);
-    const others = tabs.filter(tab => tab.id !== keeper.id && !protectDuringSweep(tab, status));
-    const skipped = new Set();
+    const others = tabs.filter(tab => tab.id !== keeper.id);
     for (let index = 0; index < others.length; index += 20) {
       await bounded(chrome.tabs.get(keeper.id), 1500);
-      await Promise.allSettled(others.slice(index, index + 20).map(async tab => {
-        const current = await bounded(chrome.tabs.get(tab.id), 1500);
-        if (protectDuringSweep(current, status)) { skipped.add(tab.id); return; }
-        await bounded(chrome.tabs.remove(tab.id), 1500);
-      }));
+      await Promise.allSettled(others.slice(index, index + 20).map(tab => bounded(chrome.tabs.remove(tab.id), 1500)));
     }
     tabs = await bounded(chrome.tabs.query({}), 1500);
-    if (!tabs.some(tab => tab.id === keeper.id) || tabs.some(tab => tab.id !== keeper.id && !skipped.has(tab.id) && !protectDuringSweep(tab, status))) {
+    if (!tabs.some(tab => tab.id === keeper.id) || tabs.some(tab => tab.id !== keeper.id)) {
       throw new Error('Очистка вкладок не завершилась. Проверки остаются на паузе, попытка повторится');
     }
-    const closed = others.length - skipped.size;
-    const protectedCount = tabs.length - 1;
     if (chrome.declarativeNetRequest) {
       const rules = await bounded(chrome.declarativeNetRequest.getSessionRules(), 1500);
       if (rules.length) await bounded(chrome.declarativeNetRequest.updateSessionRules({removeRuleIds: rules.map(rule => rule.id)}), 1500);
@@ -270,17 +229,17 @@ async function cleanupBrowser(config) {
     const saved = await bounded(chrome.storage.session.get(null), CHROME_TIMEOUT);
     const keys = Object.keys(saved).filter(key => /^(?:check_tab_\d+|tab_(?:wb|ozon)_\d+|ownedTabs|owned)$/.test(key));
     if (keys.length) await bounded(chrome.storage.session.remove(keys), CHROME_TIMEOUT);
-    await bounded(chrome.storage.local.set({cleanupIntervalMs: interval, cleanupRequested: false, cleanupNextAt: Date.now() + interval, lastCleanup: Date.now(), lastCleanupClosed: closed, lastCleanupMessage: `Очистка завершена. Закрыто вкладок: ${closed}. Сохранено для проверки доступа: ${protectedCount}`}), CHROME_TIMEOUT);
+    await bounded(chrome.storage.local.set({cleanupIntervalMs: CLEANUP_INTERVAL, cleanupRequested: false, cleanupNextAt: Date.now() + CLEANUP_INTERVAL, lastCleanup: Date.now(), lastCleanupClosed: others.length, lastCleanupMessage: `Очистка завершена. Закрыто вкладок: ${others.length}`}), CHROME_TIMEOUT);
     sweepFailures = 0;
-    await showStatus(`Очистка завершена: закрыто вкладок ${closed}. Проверки продолжатся автоматически, если мониторинг включён`);
+    await showStatus(`Очистка завершена: закрыто вкладок ${others.length}. Проверки продолжатся автоматически, если мониторинг включён`);
     return true;
   } catch (error) {
     if (++sweepFailures >= 3) {
       // Never trap the scheduler in a permanent sweep loop on an unclosable tab.
       // tick() will still require an anchor before it starts any new checks.
-      const note = 'Очистка перенесена на ' + minutes + ' мин. Не удалось закрыть все вкладки';
-      await bounded(chrome.storage.local.set({cleanupRequested: false, cleanupIntervalMs: interval,
-        cleanupNextAt: Date.now() + interval, lastCleanupMessage: note}), CHROME_TIMEOUT);
+      const note = 'Очистка перенесена на 30 минут. Не удалось закрыть все вкладки';
+      await bounded(chrome.storage.local.set({cleanupRequested: false, cleanupIntervalMs: CLEANUP_INTERVAL,
+        cleanupNextAt: Date.now() + CLEANUP_INTERVAL, lastCleanupMessage: note}), CHROME_TIMEOUT);
       sweepFailures = 0;
       await showStatus(note);
       return true;
@@ -294,13 +253,7 @@ async function openJob(job, slot, deadline, windowId) {
   const {lightweight} = await bounded(chrome.storage.local.get('lightweight'), CHROME_TIMEOUT);
   if (Date.now() >= deadline || epoch !== cleanupEpoch) throw new Error('Время проверки истекло');
   const stagingUrl = lightweight === false ? null : chrome.runtime.getURL('idle.html') + '#check-' + crypto.randomUUID();
-  let tab;
-  if (stagingUrl) opening.add(stagingUrl);
-  try {
-    tab = await chrome.tabs.create({windowId, url: stagingUrl || job.url, active: false});
-  } finally {
-    if (stagingUrl) opening.delete(stagingUrl);
-  }
+  const tab = await chrome.tabs.create({windowId, url: stagingUrl || job.url, active: false});
   const owned = {id: tab.id, url: job.url, stagingUrl, key: `check_tab_${tab.id}`};
   if (Date.now() >= deadline || epoch !== cleanupEpoch) {
     await closeOwned(owned, undefined, epoch !== cleanupEpoch);
@@ -328,17 +281,14 @@ async function openJob(job, slot, deadline, windowId) {
   return waitForDocument(tab.id, job, navigationDeadline);
 }
 async function runSlot(slot, client, windowId) {
-  const epoch = cleanupEpoch;
   let job;
   try {
-    ({job} = await api('/v1/next', {protocol: 2, client, slot, worker: workerId}));
-    if (!job || epoch !== cleanupEpoch) return;
+    ({job} = await api('/v1/next', {protocol: 2, client, slot}));
+    if (!job) return;
     const deadline = Date.now() + job.timeout_ms;
     showProgress(`Проверяется ${job.market}: ${job.article} · активных слотов: ${active.size}`);
     const {tab, documentId} = await bounded(openJob(job, slot, deadline, windowId), deadline - Date.now());
-    if (epoch !== cleanupEpoch) return;
     const result = await bounded(collectTab(tab, documentId, job, deadline), deadline - Date.now());
-    if (epoch !== cleanupEpoch) return;
     if (!result || typeof result !== 'object') throw new Error('Расширение не смогло прочитать страницу');
     await api('/v1/result', {...result, id: job.id, lease: job.lease});
     const article = job.article;
@@ -350,7 +300,6 @@ async function runSlot(slot, client, windowId) {
     // Refill this slot immediately. A card never waits for the rest of its batch.
     return true;
   } catch (e) {
-    if (epoch !== cleanupEpoch) return;
     if (job) {
       try { await api('/v1/result', {id: job.id, lease: job.lease, url: job.url, code: e.code === 'access' ? 'access' : 'unavailable', error: e.message || 'Не удалось прочитать карточку'}); }
       catch { /* The persisted lease recovers a lost result after expiry. */ }
@@ -358,9 +307,9 @@ async function runSlot(slot, client, windowId) {
     await showStatus(e.message || 'Нет связи с PaintWatch. Проверьте, что приложение запущено');
   } finally {
     const owned = liveTabs.get(slot);
-    if (owned && epoch === cleanupEpoch) {
+    if (owned) {
       try { await closeOwned(owned, owned.key); }
-      finally { if (liveTabs.get(slot) === owned) liveTabs.delete(slot); }
+      finally { liveTabs.delete(slot); }
     }
   }
 }
@@ -372,40 +321,13 @@ async function tick() {
   if (pumping) return;
   pumping = true;
   try {
-    const config = await bounded(chrome.storage.local.get(['enabled', 'client', 'workerId', 'lastRestart', 'autoCleanup', 'cleanupMinutes', 'cleanupIntervalMs', 'cleanupNextAt', 'cleanupRequested']), CHROME_TIMEOUT);
+    const config = await bounded(chrome.storage.local.get(['enabled', 'client', 'autoCleanup', 'cleanupIntervalMs', 'cleanupNextAt', 'cleanupRequested']), CHROME_TIMEOUT);
     if (!config.enabled) return;
-    const audit = Date.now() - lastAudit >= 60000;
-    if (audit) {
-      lastAudit = Date.now();
-      await cleanupTabs();
-      await auditTabs();
-    }
-    let status = await api('/v1/status');
+    const status = await api('/v1/status');
     const client = config.client || crypto.randomUUID();
-    if (!registered) {
-      // Invalidate only the previous service worker's leases in this profile.
-      if (status.recover_worker && config.client && config.workerId && config.workerId !== workerId) {
-        const result = await api('/v1/recover', {client, previous: config.workerId});
-        if (result.recovered) status = await api('/v1/status');
-      }
-      await bounded(chrome.storage.local.set({client, workerId}), CHROME_TIMEOUT);
-      registered = true;
-    }
-    // A runtime.reload() can leave an unpacked MV3 extension asleep. Reset only
-    // stale local slots and keep the current worker, alarms and pairing alive.
-    if (status.stalled && status.idle_seconds >= 120 && status.ready > 0 && !status.active &&
-        !status.verification?.length && Date.now() - (config.lastRestart || 0) >= 600000 &&
-        [...active.values()].every(task => Date.now() - task.startedAt >= 20000)) {
-      await bounded(chrome.storage.local.set({lastRestart: Date.now()}), CHROME_TIMEOUT);
-      cleanupEpoch++;
-      active.clear();
-      liveTabs.clear();
-      cleanedRules = false;
-      await cleanupTabs();
-      await showStatus('Восстанавливаем очередь проверок');
-    }
+    if (!config.client) await bounded(chrome.storage.local.set({client}), CHROME_TIMEOUT);
     if (await cleanupBrowser(config)) return;
-    if (!audit) await cleanupTabs();
+    await cleanupTabs();
     if (status.protocol !== 2 || status.wb_price_kind !== 'wb_wallet' || status.availability_status !== true) throw new Error('Обновите приложение PaintWatch до версии 0.4.5');
     if (!status.monitoring) { await showStatus('Связь есть. Включите мониторинг в PaintWatch'); return; }
     const capacity = Math.min(32, status.parallelism);
@@ -417,14 +339,8 @@ async function tick() {
       if (active.has(slot)) continue;
       remaining--;
       const task = runSlot(slot, client, window.id);
-      task.startedAt = Date.now();
       active.set(slot, task);
-      const finish = refill => {
-        if (active.get(slot) !== task) return;
-        active.delete(slot);
-        if (refill && !cleaning) schedule(0);
-      };
-      task.then(finish, () => finish(false));
+      task.then(refill => { active.delete(slot); if (refill && !cleaning) schedule(0); }, () => { active.delete(slot); });
     }
   } catch (e) { await showStatus(e.message || 'Нет связи с PaintWatch').catch(() => {}); }
   finally { pumping = false; schedule(); }
