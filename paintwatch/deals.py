@@ -16,34 +16,31 @@ from .telegram import TelegramError
 
 
 PAGE_SIZE = 6
-FRESH_SECONDS = 900
 DENIED = "Скидки доступны участникам группы. Откройте закреплённую ссылку или отправьте /join в группе."
 UNVERIFIED = "Не удалось проверить участие в группе. Повторите позже или обратитесь к администратору."
 
 
 def page(store, requested, now):
-    # Read the effective threshold now. The historical notification flag
-    # and the old price retained after a failed check are not sufficient.
+    # Each card has its own schedule. Keep its latest result until the next
+    # check, but exclude prices retained after failures and apply the current thresholds.
     with store.db() as db:
         rows = db.execute(
             """SELECT p.name, p.article, p.url, p.price, p.tag, p.last_success, p.market
                FROM products p JOIN tags t ON t.name=p.tag
                WHERE p.enabled=1 AND p.failures=0 AND p.issue=''
-                 AND p.status IN (?,?,?) AND p.last_success BETWEEN ? AND ?
+                 AND p.status IN (?,?,?) AND p.last_success>0 AND p.last_success<=?
                  AND p.price>0 AND p.price<COALESCE(p.custom_threshold,t.threshold)
                ORDER BY p.id DESC""",
-            (*CURRENT_PRICE_STATUSES, now - FRESH_SECONDS, now),
+            (*CURRENT_PRICE_STATUSES, now),
         ).fetchall()
     count = len(rows)
     pages = max(1, (count + PAGE_SIZE - 1) // PAGE_SIZE)
     number = min(pages, max(1, requested))
     start = (number - 1) * PAGE_SIZE
-    text = (
-        f"🔥 Скидки · {count}   |   {number}/{pages}\nЦены за последние 15 минут · МСК"
-    )
+    text = f"🔥 Скидки · {count}   |   {number}/{pages}\nПо последней проверке каждого товара"
     entities = []
     if not count:
-        text = "Пока нет подтверждённых цен ниже порога за последние 15 минут."
+        text = "По последним проверкам скидок нет."
     for item in rows[start : start + PAGE_SIZE]:
         name = " ".join(item["name"].split())[:95].strip() or item["article"]
         price = rub(item["price"])
@@ -60,7 +57,7 @@ def page(store, requested, now):
                 "url": parse_ref(item["url"]).url,
             }
         )
-        text += f"{name}\n{price}  ·  {display_time(item['last_success'])[11:16]}"
+        text += f"{name}\n{price}\nПроверено {display_time(item['last_success'])}"
     buttons = []
     if number > 1:
         buttons.append({"text": "‹ Назад", "callback_data": f"deals:{number - 1}"})

@@ -7,7 +7,7 @@ import httpx
 
 from paintwatch.control import TelegramControl
 from paintwatch.deals import DENIED, UNVERIFIED, page
-from paintwatch.domain import Snapshot, parse_ref
+from paintwatch.domain import PriceError, Snapshot, display_time, parse_ref
 from paintwatch.platform import SecretStore
 from paintwatch.store import Store
 from paintwatch.telegram import Telegram
@@ -63,7 +63,7 @@ class DealsTests(unittest.IsolatedAsyncioTestCase):
             result = True
         return httpx.Response(200, json={"ok": True, "result": result})
 
-    async def send(self, text, chat=None, uid=456, **extra):
+    async def send(self, command, chat=None, uid=456, **extra):
         self.requests.clear()
         sender = {"id": uid, "is_bot": False}
         message = {
@@ -71,17 +71,17 @@ class DealsTests(unittest.IsolatedAsyncioTestCase):
             "message_id": 21,
             **extra,
         }
-        if text.startswith("deals:"):
+        if command.startswith("deals:"):
             self.update = {
                 "callback_query": {
                     "from": sender,
-                    "data": text,
+                    "data": command,
                     "message": message,
                     "id": "query",
                 }
             }
         else:
-            self.update = {"message": {**message, "from": sender, "text": text}}
+            self.update = {"message": {**message, "from": sender, "text": command}}
         await self.control.poll(self.api, "fixture")
 
     def calls(self, method="sendMessage"):
@@ -181,11 +181,11 @@ class DealsTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertFalse(self.control.deals.registered(self.group, 456))
 
-    def test_threshold_freshness_availability_and_can_price(self):
+    def test_threshold_availability_and_can_price(self):
         self.add(2, price=220000)
         self.add(3, threshold=209999)
         self.add(4, price=250000, threshold=250001, age=900)
-        self.add(5, age=901)
+        self.add(5, age=-60)  # Invalid future timestamp
         self.add(6)
         self.store.enable(6, False)
         sold = self.add(7)
@@ -212,4 +212,40 @@ class DealsTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 entity["url"], parse_ref(str(n), "ozon" if n == 4 else "wb").url
             )
-        self.assertEqual(page(self.store, 1, self.now + 901)[1], [])
+
+    async def test_older_discounts_shown_until_new_result_on_refresh(self):
+        ref = self.add(2, age=2 * 86400)
+        await self.send("/start deals")
+        (original,) = self.calls()
+        self.assertEqual(len(original["entities"]), 2)
+        self.assertIn(display_time(self.now - 2 * 86400), original["text"])
+        self.assertNotIn("15 минут", original["text"])
+        self.store.record(2, Snapshot(ref, "", 220000), 300, now=self.now)
+        await self.send(
+            "deals:1",
+            text=original["text"],
+            entities=original["entities"],
+            reply_markup=original["reply_markup"],
+        )
+        (edit,) = self.calls("editMessageText")
+        self.assertEqual(len(edit["entities"]), 1)
+        self.assertIn("Краска 🎨 1", edit["text"])
+        self.assertNotIn("Краска 🎨 2", edit["text"])
+
+    def test_no_age_cutoff_and_recheck_errors_hide_retained_price(self):
+        ref = self.add(2, age=901)
+        later = self.now + 86400
+        self.assertEqual(len(page(self.store, 1, later)[1]), 2)
+        self.store.failure(2, PriceError("Timeout"), 300, now=later)
+        self.assertEqual(self.store.product(2)["price"], 210000)
+        self.assertEqual(len(page(self.store, 1, later)[1]), 1)
+        self.store.edit_tag("#6arton", 210000)
+        text, entities, _ = page(self.store, 1, later)
+        self.assertEqual(entities, [])
+        self.assertNotIn("15 минут", text)
+        self.store.edit_tag("#6arton", 220000)
+        self.assertEqual(len(page(self.store, 1, later)[1]), 1)
+        self.store.record(2, Snapshot(ref, "", 190000), 300, now=later)
+        text, entities, _ = page(self.store, 1, later)
+        self.assertEqual(len(entities), 2)
+        self.assertIn("1 900.00 ₽", text)
