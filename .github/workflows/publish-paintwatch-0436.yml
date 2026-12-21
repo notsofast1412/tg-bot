@@ -1,0 +1,28 @@
+name: Publish PaintWatch 0.4.36 Windows test archive
+on:
+  push:
+    branches: [delivery/paintwatch-0.4.36-windows]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download the verified build and attach it to its prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          file=PaintWatch-0.4.36-Windows-x64.zip
+          gh api "repos/$GH_REPO/actions/artifacts/17425041115/zip" > "$file"
+          echo "1b53bde4903483270f47bd43322739980d602945e428e21a1988158024f4cb27  $file" | sha256sum -c -
+          gh release create paintwatch-0.4.36-test "$file" \
+            --target 3da663eca71332d2152297f7b19b04c48d06abf2 \
+            --prerelease --latest=false --title 'PaintWatch 0.4.36 для Windows x64 — тестовая сборка' \
+            --notes 'Распакуйте весь ZIP и запустите PaintWatch.exe под тем же пользователем Windows. Сначала завершите старое приложение через «Выход». База и настройки сохраняются. Расширение 0.4.35 можно оставить.
+
+          Владельцу приходит личное сообщение через 90 секунд без связи с расширением и ещё одно при восстановлении. В настройках можно включить перезапуск после двух минут без связи. Для него оставьте активной заглушку PaintWatch в единственном окне выделенного Chrome. При закрытии окна возможна потеря несохранённых данных.
+
+          Сделайте бота администратором группы. Получите в личке /deals_link и закрепите ссылку в группе. Альтернативный вход для участника — /join в группе, затем /deals в личке. Бот проверяет членство перед каждой выдачей. Список содержит подтверждённые за последние 15 минут цены строго ниже порога. Подробности в TELEGRAM.md и WINDOWS.md.'
