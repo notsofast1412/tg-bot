@@ -1,0 +1,56 @@
+name: Test PaintWatch Chrome window identity
+on:
+  push:
+    branches: [test/paintwatch-window-036]
+permissions:
+  contents: read
+jobs:
+  window:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements-dev.lock
+      - run: python -m pip install --require-hashes -r requirements-dev.lock
+      - name: Identify fixture windows only
+        shell: pwsh
+        run: |
+          $env:PYTHONUTF8="1"
+          @'
+          import ctypes,os,asyncio,psutil
+          from ctypes import wintypes
+          from pathlib import Path
+          from paintwatch.platform import chrome_windows,extension_directory
+          from paintwatch.recovery import ChromeTarget
+          from playwright.async_api import async_playwright
+          def show():
+              windows=list(chrome_windows())
+              print("visible",len(windows),"selected",ChromeTarget.current())
+              for hwnd,pid,path in windows:
+                  user=ctypes.WinDLL("user32",use_last_error=True)
+                  title=ctypes.create_unicode_buffer(512)
+                  user.GetWindowTextW.argtypes=[wintypes.HWND,wintypes.LPWSTR,ctypes.c_int]
+                  user.GetWindowTextW(hwnd,title,len(title))
+                  print("hwnd",hwnd, "pid",pid, "chrome",Path(path.lower()).as_posix().endswith("/google/chrome/application/chrome.exe"), "account",psutil.Process(pid).username()==psutil.Process().username(),"title",ascii(title.value))
+          async def main():
+              assert not list(chrome_windows())
+              path=next(Path(os.environ[k])/'Google/Chrome/Application/chrome.exe' for k in ['PROGRAMFILES','PROGRAMFILES(X86)'] if (Path(os.environ[k])/'Google/Chrome/Application/chrome.exe').exists())
+              async with async_playwright() as playwright:
+                  browser=await playwright.chromium.launch(executable_path=path,headless=False)
+                  try:
+                      page=await browser.new_page()
+                      show()
+                      await page.goto((extension_directory()/'idle.html').as_uri())
+                      await page.bring_to_front()
+                      print("page",ascii(await page.title()))
+                      for _ in range(4):
+                          await page.wait_for_timeout(800)
+                          show()
+                  finally:
+                      await browser.close()
+          asyncio.run(main())
+          '@ | python -
+          exit $LASTEXITCODE
