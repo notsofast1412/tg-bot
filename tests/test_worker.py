@@ -168,7 +168,8 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
     )
     async def test_visible_chrome_window_is_detected_and_closure_is_observed(self):
         from playwright.async_api import async_playwright
-        from paintwatch.platform import chrome_window_open
+        from paintwatch.platform import chrome_window_open, extension_directory
+        from paintwatch.recovery import ChromeTarget
 
         if chrome_window_open():
             self.skipTest("Another Chrome window is already open")
@@ -177,8 +178,19 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
                 executable_path=os.environ["PAINTWATCH_TEST_BROWSER"], headless=False
             )
             try:
-                await browser.new_page()
+                page = await browser.new_page()
                 self.assertTrue(chrome_window_open())
+                self.assertIsNone(ChromeTarget.current())
+                await page.goto((extension_directory() / "idle.html").as_uri())
+                from pathlib import Path
+
+                binary = Path(os.environ["PAINTWATCH_TEST_BROWSER"]).as_posix().lower()
+                if binary.endswith("/google/chrome/application/chrome.exe"):
+                    for _ in range(20):
+                        if ChromeTarget.current():
+                            break
+                        await page.wait_for_timeout(100)
+                    self.assertIsNotNone(ChromeTarget.current())
             finally:
                 await browser.close()
             self.assertFalse(chrome_window_open())

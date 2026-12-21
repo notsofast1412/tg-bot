@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 
 from .domain import WB_WALLET_MISSING, PriceError, Snapshot, parse_ref
 from .parsers import parse_ozon
+from .recovery import ExtensionLink
 
 
 class _LoopbackServer(ThreadingHTTPServer):
@@ -27,6 +28,7 @@ class BrowserBridge:
         self.lock = threading.Lock()
         self.seen_lock = threading.Lock()
         self.last_seen = None
+        self.link = ExtensionLink()
         self.started = time.time()
         self.recent = deque(maxlen=4096)
         self.last_market = None
@@ -34,6 +36,7 @@ class BrowserBridge:
     def touch(self):
         with self.seen_lock:
             now = time.monotonic()
+            self.link.contact = now
             if self.last_seen is None or now - self.last_seen >= 10:
                 self.store.configure({"extension_seen": int(time.time())})
                 self.last_seen = now

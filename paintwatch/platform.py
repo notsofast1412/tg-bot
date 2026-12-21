@@ -132,8 +132,8 @@ def autostart(enabled):
                 pass
 
 
-def chrome_window_open():
-    """Detect Chrome windows on the current Windows desktop, including minimized ones."""
+def chrome_windows():
+    """Visible Chrome windows on this desktop, including minimized windows."""
     user = ctypes.WinDLL("user32", use_last_error=True)
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     user.FindWindowExW.argtypes = [
@@ -160,7 +160,11 @@ def chrome_window_open():
 
     # Edge and Electron also use Chrome_WidgetWin_1. Match the owning executable.
     window = None
+    visited = set()
     while window := user.FindWindowExW(None, window, "Chrome_WidgetWin_1", None):
+        if window in visited:
+            raise RuntimeError("Список окон Chrome изменился")
+        visited.add(window)
         if not user.IsWindowVisible(window):
             continue
         pid = wintypes.DWORD()
@@ -178,10 +182,13 @@ def chrome_window_open():
                 process, 0, path, ctypes.byref(length)
             ):
                 if Path(path.value).name.lower() == "chrome.exe":
-                    return True
+                    yield window, pid.value, path.value
         finally:
             kernel.CloseHandle(process)
-    return False
+
+
+def chrome_window_open():
+    return any(chrome_windows())
 
 
 def open_normal_browser(url):

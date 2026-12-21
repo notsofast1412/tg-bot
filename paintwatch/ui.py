@@ -484,6 +484,12 @@ class Window:
         self.auto_open_chrome = tk.BooleanVar(
             value=self.store.setting("auto_open_chrome", "1") == "1"
         )
+        self.notify_extension = tk.BooleanVar(
+            value=self.store.setting("notify_extension", "1") == "1"
+        )
+        self.restart_chrome = tk.BooleanVar(
+            value=self.store.setting("restart_chrome", "0") == "1"
+        )
         form = ttk.Frame(self.settings_tab)
         form.pack(anchor="nw", fill="x")
         rows = [
@@ -538,9 +544,30 @@ class Window:
                 text="Открывать Chrome, если он закрылся во время проверок",
                 variable=self.auto_open_chrome,
             ).pack(side="left")
+        link = ttk.Frame(form)
+        link.grid(row=6, column=1, sticky="w", padx=16, pady=4)
+        ttk.Label(form, text="Связь с расширением").grid(
+            row=6, column=0, sticky="nw", pady=8
+        )
         ttk.Checkbutton(
-            form, text="Запускать при входе в Windows", variable=self.startup
-        ).grid(row=6, column=1, sticky="w", pady=12, padx=16)
+            link,
+            text="Уведомлять меня в Telegram об обрыве связи и восстановлении",
+            variable=self.notify_extension,
+        ).pack(anchor="w")
+        if sys.platform == "win32":
+            ttk.Checkbutton(
+                link,
+                text="Перезапускать выделенный Chrome после 2 минут без связи",
+                variable=self.restart_chrome,
+            ).pack(anchor="w")
+            ttk.Label(
+                link,
+                text="Оставьте активной заглушку PaintWatch в единственном окне Chrome.\nПри перезапуске закроются все его вкладки. Несохранённые данные могут пропасть.",
+                style="Muted.TLabel",
+            ).pack(anchor="w", pady=(0, 4))
+        ttk.Checkbutton(
+            link, text="Запускать PaintWatch при входе в Windows", variable=self.startup
+        ).pack(anchor="w")
         ttk.Label(form, text="Код подключения расширения").grid(
             row=7, column=0, sticky="w", pady=8
         )
@@ -758,7 +785,7 @@ class Window:
             self.queue_tree, queue_rows, self.row_cache.setdefault(self.queue_tree, {})
         )
         active = self.store.setting("monitoring", "0") == "1"
-        connected = time.time() - self.store.monitor_last_seen() < 120
+        connected = time.time() - self.store.monitor_last_seen() < 90
         load = self.bridge.status()
         self._refresh_statistics(load)
         if self.notebook.select() != str(self.settings_page):
@@ -983,6 +1010,10 @@ class Window:
             dest = self.dest.get().strip()
             if not dest.lstrip("-").isdigit():
                 raise ValueError("Регион WB должен быть числовым dest")
+            if self.restart_chrome.get() and not self.auto_open_chrome.get():
+                raise ValueError(
+                    "Для перезапуска включите открытие Chrome при закрытии окна"
+                )
             token = self.token.get().strip()
             if token:
                 import re
@@ -1011,6 +1042,8 @@ class Window:
                     "wb_dest": dest,
                     "autostart": int(self.startup.get()),
                     "auto_open_chrome": int(self.auto_open_chrome.get()),
+                    "notify_extension": int(self.notify_extension.get()),
+                    "restart_chrome": int(self.restart_chrome.get()),
                 }
             )
             if changed_interval:

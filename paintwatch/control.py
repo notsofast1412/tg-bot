@@ -7,6 +7,7 @@ import re
 import time
 
 from .add_dialog import AddDialog, CANCEL
+from .deals import Deals
 from .domain import current_can_price, money, rub
 from .mentions import ALLOWED_UPDATES, GROUP_COMMANDS, GroupMentions
 from .report import status_report
@@ -20,6 +21,7 @@ BUTTONS = {
     "▶️ Запустить": "/run",
     "⏸ Остановить": "/stop",
     "📦 Товары": "/products",
+    "🏷 Скидки": "/deals",
     "🏷 Теги": "/tags",
     "➕ Добавить товар": "/add",
     "➕ Добавить тег": "/tag",
@@ -36,7 +38,7 @@ KEYBOARD = {
     "is_persistent": True,
     "input_field_placeholder": "Выберите действие или введите команду",
 }
-MENU_VERSION = "0.4.34"
+MENU_VERSION = "0.4.36"
 COMMANDS = [
     {"command": command, "description": description}
     for command, description in (
@@ -47,6 +49,8 @@ COMMANDS = [
         ("run", "Включить расписание"),
         ("stop", "Остановить мониторинг и разовый обход"),
         ("products", "Список товаров"),
+        ("deals", "Скидки в личке для участников группы"),
+        ("deals_link", "Получить ссылку для закрепления в группе"),
         ("tags", "Список тегов и порогов"),
         ("add", "Добавить товары: ссылки или артикулы"),
         ("cancel", "Отменить добавление товара"),
@@ -75,6 +79,9 @@ HELP = """PaintWatch — управление
 /status — состояние, скорость и ресурсы ВМ
 /details — подробная статистика и служебные ошибки
 /run /stop — включить / остановить мониторинг
+/deals_link — получить ссылку для закрепления в группе
+/deals — товары ниже порога для участников группы
+/join в группе — подключить скидки в личке бота
 /products [страница] — список товаров (ID из первого столбца)
 /add #тег ссылка [ссылка…] — добавить товары
 /add #тег артикул — бот спросит площадку
@@ -108,6 +115,7 @@ class TelegramControl:
         self.uptime_since = time.monotonic()
         self.menu_retry_at = 0
         self.group = None
+        self.deals = Deals(store)
 
     def group_mentions(self, fingerprint):
         chat = GroupMentions.parse_chat(self.store.setting("chat_id"))
@@ -389,6 +397,8 @@ class TelegramControl:
             self.store.configure({key: update["update_id"] + 1})
             group = self.group_mentions(fingerprint)
             group.observe(update)
+            if await self.deals.handle(api, group, update):
+                continue
             message = update.get("message", {})
             if await group.handle(api, message):
                 continue
@@ -481,10 +491,12 @@ class TelegramControl:
             )
         self.store.configure({key: signature})
 
-    async def alert(self, api):
+    async def alert(self, api, fingerprint="local"):
         owner = self.owner()
         if not owner:
             return
+        if self.bridge:
+            await self.bridge.link.notify(self.store, api, owner, fingerprint)
         for market in CARD_ALERT_THRESHOLDS:
             alert = self.store.claim_card_alert(owner, market, int(time.time()))
             if alert is None:
@@ -527,7 +539,7 @@ class TelegramControl:
                         fingerprint = current
                     if api:
                         await self.poll(api, fingerprint)
-                        await self.alert(api)
+                        await self.alert(api, fingerprint)
                         await self.group_mentions(fingerprint).deliver(api)
                         if time.time() >= self.menu_retry_at:
                             try:

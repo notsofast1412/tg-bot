@@ -7,6 +7,7 @@ from .telegram import TelegramError
 
 
 GROUP_COMMANDS = [
+    {"command": "join", "description": "Подключить скидки в личке бота"},
     {"command": "tagall", "description": "Упомянуть участников по username или ID"},
     {
         "command": "tagall_status",
@@ -15,7 +16,7 @@ GROUP_COMMANDS = [
     {"command": "tagall_cancel", "description": "Остановить оставшиеся упоминания"},
     {"command": "here", "description": "Добавить себя в список упоминаний"},
 ]
-ALLOWED_UPDATES = ["message", "chat_member", "my_chat_member"]
+ALLOWED_UPDATES = ["message", "chat_member", "my_chat_member", "callback_query"]
 
 
 def mention_message(users):
@@ -107,6 +108,11 @@ class GroupMentions:
                 "INSERT INTO telegram_members VALUES(?,?,?,?,?) ON CONFLICT(bot,chat_id,user_id) DO UPDATE SET username=excluded.username,active=excluded.active WHERE username<>excluded.username OR active<>excluded.active",
                 (self.bot, chat, uid, username, int(active)),
             )
+            if not active:
+                db.execute(
+                    "DELETE FROM telegram_deals_members WHERE bot=? AND chat_id=? AND user_id=?",
+                    (self.bot, chat, uid),
+                )
 
     def observe(self, update):
         if not self.configured():
@@ -172,7 +178,9 @@ class GroupMentions:
         if not parts:
             return False
         command, _, target = parts[0].lower().partition("@")
-        if command not in {"/" + item["command"] for item in GROUP_COMMANDS}:
+        if command == "/join" or command not in {
+            "/" + item["command"] for item in GROUP_COMMANDS
+        }:
             return False
         chat, sender = message.get("chat", {}), message.get("from", {})
         private = (

@@ -444,7 +444,9 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
             await self.control.alert(self.api)
         self.assertEqual(self.api.send.await_count, 3)
 
-    async def test_extension_loss_is_visible_on_demand_without_a_private_alert(self):
+    async def test_never_paired_extension_is_visible_on_demand_without_a_private_alert(
+        self,
+    ):
         self.store.add([parse_ref("1", "ozon")], "", "#arton")
         self.store.configure({"monitoring": 1})
         with patch("time.time", return_value=self.control.started + 91):

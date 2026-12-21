@@ -6,10 +6,13 @@ import sys
 import threading
 import time
 
+import psutil
+
 from .browser import BrowserCollector
 from .control import TelegramControl
 from .domain import PriceError
 from .platform import chrome_window_open, open_normal_browser
+from .recovery import ChromeRecovery
 from .telegram import Telegram, TelegramError, deliver
 
 
@@ -24,6 +27,7 @@ class Worker:
         self.store = store
         self.vault = vault
         self.bridge = bridge
+        self.recovery = ChromeRecovery()
         self.next_chrome_check = 0.0
         self.chrome_missing_since = None
         self.next_chrome_launch = 0.0
@@ -168,6 +172,19 @@ class Worker:
                     if recovered:
                         self.events.put(
                             ("status", f"Освобождено зависших проверок — {recovered}")
+                        )
+                    try:
+                        note = self.recovery.tick(
+                            self.store, self.bridge.link, self.stop_requested
+                        )
+                        if note:
+                            self.events.put(("status", note))
+                    except (OSError, RuntimeError, psutil.Error) as error:
+                        self.events.put(
+                            (
+                                "status",
+                                f"Не удалось проверить окно Chrome ({type(error).__name__})",
+                            )
                         )
                     next_recovery = time.monotonic() + 5
                 self.check_chrome()

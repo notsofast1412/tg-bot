@@ -83,6 +83,10 @@ class Store:
                     product_id INTEGER PRIMARY KEY REFERENCES products(id) ON DELETE CASCADE,
                     request TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS telegram_deals_members(
+                    bot TEXT NOT NULL,chat_id INTEGER NOT NULL,user_id INTEGER NOT NULL,
+                    PRIMARY KEY(bot,chat_id,user_id)
+                );
                 CREATE TABLE IF NOT EXISTS telegram_members(
                     bot TEXT NOT NULL,chat_id INTEGER NOT NULL,user_id INTEGER NOT NULL,
                     username TEXT NOT NULL,active INTEGER NOT NULL,
@@ -349,15 +353,14 @@ class Store:
                 )
             ]
 
-    def needs_chrome(self):
+    def needs_chrome(self, *, require_autostart=True):
         with self.db() as db:
             settings = self.settings(
                 {"collector": "extension", "auto_open_chrome": "1", "monitoring": "0"},
                 connection=db,
             )
-            if (
-                settings["collector"] != "extension"
-                or settings["auto_open_chrome"] != "1"
+            if settings["collector"] != "extension" or (
+                require_autostart and settings["auto_open_chrome"] != "1"
             ):
                 return False
             return bool(
