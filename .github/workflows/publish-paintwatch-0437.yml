@@ -1,0 +1,26 @@
+name: Publish PaintWatch 0.4.37 Windows test archive
+on:
+  push:
+    branches: [delivery/paintwatch-0.4.37-windows]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download the verified build and attach it to its prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          file=PaintWatch-0.4.37-Windows-x64.zip
+          gh api "repos/$GH_REPO/actions/artifacts/17436974069/zip" > "$file"
+          echo "6d2783d41160538934be44bf6a0af181da19a82f29473ac4e40f8e6fa901893d  $file" | sha256sum -c -
+          gh release create paintwatch-0.4.37-test "$file" \
+            --target 571be46b8f08f0789a45440acedd7c770bdcc530 \
+            --prerelease --latest=false --title 'PaintWatch 0.4.37 для Windows x64 — тестовая сборка' \
+            --notes 'Команда /deals теперь показывает все включённые товары, у которых последняя проверенная цена в базе ниже порога. Ограничение в 15 минут снято для списка скидок. Под каждой ценой указаны дата и время проверки по Москве. Кнопка «Обновить» перечитывает базу. Товары с ошибкой, без цены и закончившиеся позиции скрыты. Правила автоматических уведомлений в группе сохранены.
+
+          Для обновления завершите PaintWatch через «Выход», распакуйте весь ZIP в новую папку и запустите PaintWatch.exe под тем же пользователем Windows. База, участники и настройки сохраняются. Оставьте подключённое расширение 0.4.35 в прежней папке.'
