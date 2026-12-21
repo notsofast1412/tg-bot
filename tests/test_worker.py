@@ -1,4 +1,5 @@
 import os
+from pathlib import Path
 import sys
 import tempfile
 import time
@@ -182,8 +183,6 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(chrome_window_open())
                 self.assertIsNone(ChromeTarget.current())
                 await page.goto((extension_directory() / "idle.html").as_uri())
-                from pathlib import Path
-
                 binary = Path(os.environ["PAINTWATCH_TEST_BROWSER"]).as_posix().lower()
                 if binary.endswith("/google/chrome/application/chrome.exe"):
                     for _ in range(20):
@@ -191,6 +190,9 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
                             break
                         await page.wait_for_timeout(100)
                     self.assertIsNotNone(ChromeTarget.current())
+                    second = await browser.new_page()
+                    await second.bring_to_front()
+                    self.assertIsNone(ChromeTarget.current())
             finally:
                 await browser.close()
             self.assertFalse(chrome_window_open())

@@ -144,6 +144,10 @@ def chrome_windows():
     ]
     user.FindWindowExW.restype = wintypes.HWND
     user.IsWindowVisible.argtypes = [wintypes.HWND]
+    user.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+    user.GetWindow.restype = wintypes.HWND
+    user.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+    user.GetWindowLongW.restype = wintypes.LONG
     user.GetWindowThreadProcessId.argtypes = [
         wintypes.HWND,
         ctypes.POINTER(wintypes.DWORD),
@@ -167,6 +171,10 @@ def chrome_windows():
         visited.add(window)
         if not user.IsWindowVisible(window):
             continue
+        # Chrome also uses this class for owned tool windows (e.g. Translate).
+        # Count ordinary windows separately even when they share the same PID.
+        if user.GetWindowLongW(window, -20) & 0x80 and user.GetWindow(window, 4):
+            continue  # GWL_EXSTYLE / WS_EX_TOOLWINDOW and GW_OWNER
         pid = wintypes.DWORD()
         if not user.GetWindowThreadProcessId(window, ctypes.byref(pid)):
             continue
